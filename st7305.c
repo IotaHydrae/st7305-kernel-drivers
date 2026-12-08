@@ -10,6 +10,7 @@
  * Copyright (c) 2025 Wooden Chair <hua.zheng@embeddedboys.com>
  */
 
+#include <linux/atomic.h>
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
@@ -17,6 +18,7 @@
 #include <linux/module.h>
 #include <linux/property.h>
 #include <linux/spi/spi.h>
+#include <linux/wait.h>
 #include <video/mipi_display.h>
 
 #include <drm/drm_atomic_helper.h>
@@ -24,7 +26,6 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_fb_cma_helper.h>
 #include <drm/drm_fb_helper.h>
-#include <drm/drm_format_helper.h>
 #include <drm/drm_gem_cma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_managed.h>
@@ -35,10 +36,13 @@
 
 #define DRV_NAME "st7305"
 
+/* TE period is 62.5 ms at the slowest HPM rate (16 Hz); allow a few frames. */
+#define ST7305_TE_TIMEOUT_MS 200
+
 #define ST7305_MADCTL_MY BIT(7) // Page Address Order
 #define ST7305_MADCTL_MX BIT(6) // Column Address Order
 #define ST7305_MADCTL_MV BIT(5) // Page/Column Order
-#define ST7305_MADCTL_DO BIT(4) // Data Order, using in MX=1
+#define ST7305_W420_ADDRESS_MODE 0x48 /* Mirror columns, data order */
 #define ST7305_MADCTL_GS BIT(3) // Data refresh Bottom to Top
 
 struct st7305 {
@@ -47,11 +51,17 @@ struct st7305 {
 	struct mipi_dbi *dbi;
 	struct drm_device *drm;
 
-	/* TODO: support TE */
 	struct gpio_desc *te;
-	struct completion refresh_done;
+	atomic_t te_seq;
+	wait_queue_head_t te_wq;
+	int te_timeout_seq;
+	bool te_timed_out;
 
 	u8 dither_type;
+	u8 last_dither_type;
+	bool panel_ready;
+	bool needs_full_refresh;
+	__le32 *scanline;
 
 	const struct st7305_panel_desc *desc;
 };
@@ -68,8 +78,11 @@ struct st7305_panel_desc {
 	u8 page_count;
 
 	size_t bufsize;
+	bool set_bit_is_black;
+	bool partial_refresh;
 
-	int (*init_seq)(struct st7305 *st7305);
+	int (*init)(struct st7305 *st7305);
+	int (*post_init)(struct st7305 *st7305);
 	void (*draw_pixel)(u8 *dst, uint x, uint y, u8 left_offset,
 			   u8 page_size, u8 gray);
 };
@@ -100,8 +113,99 @@ static irqreturn_t st7305_irq_handler(int irq, void *dev_id)
 {
 	struct st7305 *st7305 = (struct st7305 *)dev_id;
 
-	complete(&st7305->refresh_done);
+	atomic_inc(&st7305->te_seq);
+	wake_up(&st7305->te_wq);
 	return IRQ_HANDLED;
+}
+
+struct st7305_dbi_context {
+	struct mipi_dbi *dbi;
+	int accum_err;
+};
+
+/* Stop sending commands after the first failed write. */
+#define st7305_dbi_command_multi(ctx, cmd, seq...) \
+	do { \
+		struct st7305_dbi_context *__ctx = (ctx); \
+		if (!__ctx->accum_err) \
+			__ctx->accum_err = mipi_dbi_command(__ctx->dbi, cmd, ##seq); \
+	} while (0)
+
+static int st7305_default_init(struct st7305 *st7305)
+{
+	struct st7305_dbi_context ctx = { .dbi = st7305->dbi };
+	const u8 *caset = st7305->desc->caset;
+	const u8 *raset = st7305->desc->raset;
+
+	st7305_reset(ctx.dbi);
+
+	st7305_dbi_command_multi(&ctx, 0xd1, 0x01); /* Enable booster */
+	st7305_dbi_command_multi(&ctx, 0xc0, 0x12, 0x0a); /* Gate voltage */
+
+	/* Source voltages: VSHP, VSLP, VSHN, VSLN */
+	st7305_dbi_command_multi(&ctx, 0xc1, 0x3c, 0x3e, 0x3c, 0x3c);
+	st7305_dbi_command_multi(&ctx, 0xc2, 0x23, 0x21, 0x23, 0x23);
+	st7305_dbi_command_multi(&ctx, 0xc4, 0x5a, 0x5c, 0x5a, 0x5a);
+	st7305_dbi_command_multi(&ctx, 0xc5, 0x37, 0x35, 0x37, 0x37);
+
+	st7305_dbi_command_multi(&ctx, 0xd8, 0x80, 0xe9);
+	st7305_dbi_command_multi(&ctx, 0xb2, 0x02); /* Frame rate */
+
+	/* Gate equalization in HPM and LPM */
+	st7305_dbi_command_multi(&ctx, 0xb3, 0xe5, 0xf6, 0x17, 0x77, 0x77,
+				 0x77, 0x77, 0x77, 0x77, 0x71);
+	st7305_dbi_command_multi(&ctx, 0xb4, 0x05, 0x46, 0x77, 0x77, 0x77,
+				 0x77, 0x76, 0x45);
+	st7305_dbi_command_multi(&ctx, 0x62, 0x32, 0x03, 0x1f); /* Gate timing */
+	st7305_dbi_command_multi(&ctx, 0xb7, 0x13); /* Enable source EQ */
+
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_EXIT_SLEEP_MODE);
+	if (ctx.accum_err)
+		return ctx.accum_err;
+	msleep(120);
+
+	st7305_dbi_command_multi(&ctx, 0xc9, 0x00); /* Select source voltage */
+
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_ADDRESS_MODE,
+				 ST7305_MADCTL_MX | ST7305_MADCTL_GS);
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_PIXEL_FORMAT, 0x11);
+	st7305_dbi_command_multi(&ctx, 0xb9, 0x20); /* Gamma mode */
+	st7305_dbi_command_multi(&ctx, 0xb8, 0x29); /* Panel setting */
+
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_COLUMN_ADDRESS, caset[0], caset[1]);
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_PAGE_ADDRESS, raset[0], raset[1]);
+
+	st7305_dbi_command_multi(&ctx, 0xd0, 0xff); /* Auto power down */
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_EXIT_IDLE_MODE); /* High power mode */
+	st7305_dbi_command_multi(&ctx, 0xbb, 0x4f); /* Enable RAM clear */
+
+	if (st7305->te)
+		st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_TEAR_ON, 0x00);
+	else
+		st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_TEAR_OFF);
+
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_ENTER_INVERT_MODE);
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_DISPLAY_ON);
+	if (ctx.accum_err)
+		return ctx.accum_err;
+
+	return st7305->desc->post_init(st7305);
+}
+
+static void st7305_panel_enable(struct st7305 *st7305)
+{
+	int ret;
+
+	memset(st7305->dbidev->tx_buf, 0, st7305->desc->bufsize);
+	st7305->needs_full_refresh = true;
+	st7305->te_timed_out = false;
+	if (st7305->desc->init)
+		ret = st7305->desc->init(st7305);
+	else
+		ret = st7305_default_init(st7305);
+	st7305->panel_ready = !ret;
+	if (ret)
+		dev_err_ratelimited(st7305->dev, "Failed to initialize panel: %d\n", ret);
 }
 
 static void st7305_pipe_enable(struct drm_simple_display_pipe *pipe,
@@ -109,85 +213,11 @@ static void st7305_pipe_enable(struct drm_simple_display_pipe *pipe,
 			       struct drm_plane_state *plane_state)
 {
 	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(pipe->crtc.dev);
-	struct mipi_dbi *dbi = &dbidev->dbi;
-	struct st7305 *st7305 = dbi_to_st7305(dbi);
-	const u8 *caset, *raset;
-	u8 addr_mode;
 	int idx;
 
 	if (!drm_dev_enter(pipe->crtc.dev, &idx))
 		return;
-
-	caset = st7305->desc->caset;
-	raset = st7305->desc->raset;
-
-	st7305_reset(dbi);
-
-	mipi_dbi_command(dbi, 0xD1, 0x01); // Booster Enable
-	mipi_dbi_command(dbi, 0xC0, 0x12, 0x0A); // Gate Voltage Setting
-
-	mipi_dbi_command(dbi, 0xC1, 0x3C, 0x3E, 0x3C,
-			 0x3C); // VSHP Setting (4.8V)
-	mipi_dbi_command(dbi, 0xC2, 0x23, 0x21, 0x23,
-			 0x23); // VSLP Setting (0.98V)
-	mipi_dbi_command(dbi, 0xC4, 0x5A, 0x5C, 0x5A,
-			 0x5A); // VSHN Setting (-3.6V)
-	mipi_dbi_command(dbi, 0xC5, 0x37, 0x35, 0x37,
-			 0x37); // VSLN Setting (0.22V)
-
-	mipi_dbi_command(dbi, 0xD8, 0x80, 0xE9);
-
-	mipi_dbi_command(dbi, 0xB2, 0x02); // Frame Rate Control
-
-	// Update Period Gate EQ Control in HPM
-	mipi_dbi_command(dbi, 0xB3, 0xE5, 0xF6, 0x17, 0x77, 0x77, 0x77, 0x77,
-			 0x77, 0x77, 0x71);
-	// Update Period Gate EQ Control in LPM
-	mipi_dbi_command(dbi, 0xB4, 0x05, 0x46, 0x77, 0x77, 0x77, 0x77, 0x76,
-			 0x45);
-	mipi_dbi_command(dbi, 0x62, 0x32, 0x03, 0x1F); // Gate Timing Control
-
-	mipi_dbi_command(dbi, 0xB7, 0x13); // Source EQ Enable
-
-	mipi_dbi_command(dbi, MIPI_DCS_EXIT_SLEEP_MODE);
-	msleep(120);
-
-	mipi_dbi_command(dbi, 0xC9, 0x00); // Source Voltage Select
-
-	switch (dbidev->rotation) {
-	default:
-		addr_mode = ST7305_MADCTL_MX | ST7305_MADCTL_GS;
-		break;
-	case 90:
-	case 180:
-	case 270:
-		addr_mode = ST7305_MADCTL_MX | ST7305_MADCTL_GS;
-		printk("%s, Rotation is not supported yet.", __func__);
-		break;
-	}
-	mipi_dbi_command(dbi, MIPI_DCS_SET_ADDRESS_MODE, addr_mode);
-	mipi_dbi_command(dbi, MIPI_DCS_SET_PIXEL_FORMAT,
-			 0x11); // 3 write for 24bit
-	mipi_dbi_command(dbi, 0xB9, 0x20); // Gamma Mode Setting
-	mipi_dbi_command(dbi, 0xB8, 0x29); // Panel Setting
-
-	mipi_dbi_command(dbi, MIPI_DCS_SET_COLUMN_ADDRESS, caset[0], caset[1]);
-	mipi_dbi_command(dbi, MIPI_DCS_SET_PAGE_ADDRESS, raset[0], raset[1]);
-
-	mipi_dbi_command(dbi, 0xD0, 0xFF); // Auto power down
-	mipi_dbi_command(dbi, 0x38); // High Power Mode on
-	mipi_dbi_command(dbi, 0xBB, 0x4F); // Enable Clear RAM
-
-	if (st7305->te)
-		mipi_dbi_command(dbi, 0x35, 0x00); // 0b00: TE v-blanking mode
-	else
-		mipi_dbi_command(dbi, 0x34); // TE off
-
-	mipi_dbi_command(dbi, MIPI_DCS_ENTER_INVERT_MODE);
-	mipi_dbi_command(dbi, MIPI_DCS_SET_DISPLAY_ON);
-
-	st7305->desc->init_seq(st7305);
-
+	st7305_panel_enable(dbidev_to_st7305(dbidev));
 	drm_dev_exit(idx);
 }
 
@@ -195,9 +225,11 @@ static void st7305_pipe_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(pipe->crtc.dev);
 	struct mipi_dbi *dbi = &dbidev->dbi;
+	struct st7305 *st7305 = dbidev_to_st7305(dbidev);
 
 	DRM_DEBUG_KMS("\n");
 
+	st7305->panel_ready = false;
 	mipi_dbi_command(dbi, MIPI_DCS_SET_DISPLAY_OFF);
 }
 
@@ -234,59 +266,53 @@ static inline void st7306_draw_pixel(u8 *dst, uint x, uint y, u8 left_offset,
 	dst[byte_idx] = (val & ~mask) | (on & mask);
 }
 
-static void st7305_xrgb8888_to_mono(u8 *dst, void *vaddr,
+static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 				    struct drm_framebuffer *fb,
-				    struct drm_rect *clip)
+				    const struct drm_rect *clip, u8 dither_type)
 {
 	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(fb->dev);
-	size_t len = (clip->x2 - clip->x1) * (clip->y2 - clip->y1);
-	void (*draw_pixel)(u8 *dst, uint x, uint y, u8 left_offset,
-			   u8 page_size, u8 gray);
 	struct st7305 *st7305 = dbidev_to_st7305(dbidev);
-	u8 *src, *buf, *dither_buf;
-	u8 offset, page_size;
-	unsigned int x, y;
+	const struct st7305_panel_desc *desc = st7305->desc;
+	unsigned int width = drm_rect_width(clip);
+	__le32 *line = st7305->scanline;
+	u8 polarity = desc->set_bit_is_black ? 0xff : 0;
+	u8 *gray = (u8 *)line;
+	const u8 *src;
+	unsigned int x;
+	int y;
 
-	buf = kmalloc(len, GFP_KERNEL);
-	if (!buf)
-		return;
+	src = vaddr + fb->offsets[0] + clip->y1 * fb->pitches[0] +
+	      clip->x1 * sizeof(*line);
+	for (y = clip->y1; y < clip->y2; y++) {
+		memcpy(line, src, width * sizeof(*line));
+		/* Compact the row in place. Each gray byte replaces data already read. */
+		for (x = 0; x < width; x++) {
+			u32 pixel = le32_to_cpu(line[x]);
+			u8 r = pixel >> 16;
+			u8 g = pixel >> 8;
+			u8 b = pixel;
 
-	drm_fb_xrgb8888_to_gray8(buf, vaddr, fb, clip);
-	src = buf;
+			gray[x] = (3 * r + 6 * g + b) / 10;
+		}
+		if (dither_type != DITHER_TYPE_NONE) {
+			dither_gray8_row_to_bw(dither_type, gray, width, clip->x1, y);
+		}
 
-	if (st7305->dither_type > 0) {
-		dither_buf = kzalloc(fb->width * fb->height, GFP_KERNEL);
-		if (!dither_buf)
-			goto free_buf;
+		for (x = 0; x < width; x++)
+			desc->draw_pixel(dst, clip->x1 + x, y, desc->left_offset,
+					 desc->page_size, gray[x] ^ polarity);
 
-		dither_gray8_to_bw(st7305->dither_type, buf, dither_buf,
-				   fb->width, fb->height);
-		src = dither_buf;
+		src += fb->pitches[0];
 	}
-
-	offset = st7305->desc->left_offset;
-	page_size = st7305->desc->page_size;
-	draw_pixel = st7305->desc->draw_pixel;
-
-	for (y = clip->y1; y < clip->y2; y++)
-		for (x = clip->x1; x < clip->x2; x++)
-			draw_pixel(dst, x, y, offset, page_size, *src++);
-
-	if (st7305->dither_type > 0) {
-		kfree(dither_buf);
-	}
-
-free_buf:
-	kfree(buf);
 }
 
 static int st7305_buf_copy(void *dst, struct drm_framebuffer *fb,
-			   struct drm_rect *clip)
+			   struct drm_rect *clip, u8 dither_type)
 {
 	struct drm_gem_cma_object *cma_obj = drm_fb_cma_get_gem_obj(fb, 0);
 	struct dma_buf_attachment *import_attach = cma_obj->base.import_attach;
 	void *src = cma_obj->vaddr;
-	int ret = 0;
+	int ret;
 
 	if (import_attach) {
 		ret = dma_buf_begin_cpu_access(import_attach->dmabuf,
@@ -295,50 +321,112 @@ static int st7305_buf_copy(void *dst, struct drm_framebuffer *fb,
 			return ret;
 	}
 
-	st7305_xrgb8888_to_mono(dst, src, fb, clip);
+	st7305_xrgb8888_to_mono(dst, src, fb, clip, dither_type);
 
 	if (import_attach)
-		ret = dma_buf_end_cpu_access(import_attach->dmabuf,
-					     DMA_FROM_DEVICE);
+		return dma_buf_end_cpu_access(import_attach->dmabuf, DMA_FROM_DEVICE);
 
-	return ret;
+	return 0;
 }
 
-static void st7305_fb_dirty(struct drm_framebuffer *fb, struct drm_rect *rect)
+static void st7305_wait_te(struct st7305 *st7305)
+{
+	int seq;
+
+	if (!st7305->te)
+		return;
+
+	seq = atomic_read(&st7305->te_seq);
+	/* After a timeout, only resume waiting once TE pulses return. */
+	if (st7305->te_timed_out && seq == st7305->te_timeout_seq)
+		return;
+
+	/* An IRQ after the snapshot counts even if it arrives before we sleep. */
+	if (!wait_event_timeout(st7305->te_wq,
+				atomic_read(&st7305->te_seq) != seq,
+				msecs_to_jiffies(ST7305_TE_TIMEOUT_MS))) {
+		st7305->te_timeout_seq = seq;
+		st7305->te_timed_out = true;
+		dev_warn_ratelimited(st7305->dev, "TE wait timeout (%u ms)\n",
+				     ST7305_TE_TIMEOUT_MS);
+	} else {
+		st7305->te_timed_out = false;
+	}
+}
+
+static int st7305_flush_rows(struct st7305 *st7305, struct drm_rect *rect)
+{
+	const struct st7305_panel_desc *desc = st7305->desc;
+	u8 *tx_buf = (u8 *)st7305->dbidev->tx_buf;
+	unsigned int first_page = rect->y1 / 2;
+	unsigned int end_page = DIV_ROUND_UP(rect->y2, 2);
+	int ret;
+
+	ret = mipi_dbi_command(st7305->dbi, MIPI_DCS_SET_PAGE_ADDRESS,
+			       desc->raset[0] + first_page, desc->raset[0] + end_page - 1);
+	if (ret)
+		return ret;
+
+	st7305_wait_te(st7305);
+	return mipi_dbi_command_buf(st7305->dbi, MIPI_DCS_WRITE_MEMORY_START,
+				    tx_buf + first_page * desc->page_size,
+				    (end_page - first_page) * desc->page_size);
+}
+
+static void st7305_fb_dirty(struct drm_framebuffer *fb, struct drm_rect *rect,
+			    u8 dither_type)
 {
 	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(fb->dev);
 	struct mipi_dbi *dbi = &dbidev->dbi;
 	struct st7305 *st7305 = dbi_to_st7305(&dbidev->dbi);
-	size_t bufsize;
 	int ret = 0;
 	int idx;
 
 	if (!drm_dev_enter(fb->dev, &idx))
 		return;
 
+	if (!st7305->panel_ready) {
+		st7305_panel_enable(st7305);
+		if (!st7305->panel_ready)
+			goto out;
+	}
+
 	DRM_DEBUG_KMS("Flushing [FB:%d] " DRM_RECT_FMT "\n", fb->base.id,
 		      DRM_RECT_ARG(rect));
 
-	bufsize = st7305->desc->bufsize;
-
-	ret = st7305_buf_copy(dbidev->tx_buf, fb, rect);
+	ret = st7305_buf_copy(dbidev->tx_buf, fb, rect, dither_type);
 	if (ret)
 		goto err_msg;
 
-	if (st7305->te) {
-		wait_for_completion_timeout(&st7305->refresh_done,
-					    msecs_to_jiffies(50));
-		reinit_completion(&st7305->refresh_done);
+	if (st7305->desc->partial_refresh) {
+		ret = st7305_flush_rows(st7305, rect);
+	} else {
+		st7305_wait_te(st7305);
+		ret = mipi_dbi_command_buf(dbi, MIPI_DCS_WRITE_MEMORY_START,
+					   (u8 *)dbidev->tx_buf, st7305->desc->bufsize);
 	}
 
-	ret = mipi_dbi_command_buf(dbi, MIPI_DCS_WRITE_MEMORY_START,
-				   (u8 *)dbidev->tx_buf, bufsize);
 err_msg:
+	st7305->needs_full_refresh = ret != 0;
 	if (ret)
-		dev_err_once(fb->dev->dev, "Failed to update display %d\n",
-			     ret);
+		dev_err_ratelimited(st7305->dev, "Failed to update display: %d\n", ret);
+	else
+		st7305->last_dither_type = dither_type;
 
+out:
 	drm_dev_exit(idx);
+}
+
+static bool st7305_requires_full_refresh(const struct st7305 *st7305,
+					 u8 dither_type)
+{
+	if (st7305->needs_full_refresh)
+		return true;
+
+	if (dither_type != st7305->last_dither_type)
+		return true;
+
+	return dither_type != DITHER_TYPE_NONE && !st7305->desc->partial_refresh;
 }
 
 static void st7305_pipe_update(struct drm_simple_display_pipe *pipe,
@@ -348,21 +436,22 @@ static void st7305_pipe_update(struct drm_simple_display_pipe *pipe,
 	struct st7305 *st7305 = dbidev_to_st7305(dbidev);
 	struct drm_plane_state *state = pipe->plane.state;
 	struct drm_framebuffer *fb = state->fb;
+	u8 dither_type = READ_ONCE(st7305->dither_type);
 	struct drm_rect rect;
 
-	if (!pipe->crtc.state->active)
+	if (!pipe->crtc.state->active || !fb)
 		return;
 
-	if (st7305->dither_type > 0) {
+	if (st7305_requires_full_refresh(st7305, dither_type)) {
 		rect.x1 = 0;
 		rect.y1 = 0;
 		rect.x2 = fb->width;
 		rect.y2 = fb->height;
-		st7305_fb_dirty(fb, &rect);
-	} else {
-		if (drm_atomic_helper_damage_merged(old_state, state, &rect))
-			st7305_fb_dirty(fb, &rect);
+	} else if (!drm_atomic_helper_damage_merged(old_state, state, &rect)) {
+		return;
 	}
+
+	st7305_fb_dirty(fb, &rect, dither_type);
 }
 
 static const u32 st7305_formats[] = {
@@ -376,11 +465,16 @@ static const struct drm_simple_display_pipe_funcs st7305_pipe_funcs = {
 	.prepare_fb = drm_gem_fb_simple_display_pipe_prepare_fb,
 };
 
+static const struct drm_mode_config_helper_funcs st7305_mode_config_helpers = {
+	/* Initialize the panel and enable TE before the first memory write. */
+	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+};
+
 static ssize_t dither_type_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
 	struct st7305 *st7305 = dev_get_drvdata(dev);
-	return scnprintf(buf, PAGE_SIZE, "%u\n", st7305->dither_type);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(st7305->dither_type));
 }
 
 static ssize_t dither_type_store(struct device *dev,
@@ -398,10 +492,10 @@ static ssize_t dither_type_store(struct device *dev,
 	if (val >= DITHER_TYPE_MAX)
 		return -EINVAL;
 
-	st7305->dither_type = val;
+	WRITE_ONCE(st7305->dither_type, val);
 
 	dev_info(dev, "set dither type to <%s>\n",
-		 dither_get_name(st7305->dither_type));
+		 dither_get_name(val));
 
 	return count;
 }
@@ -418,26 +512,20 @@ static const struct attribute_group st7305_attr_group = {
 	.attrs = st7305_attrs
 };
 
-static int ydp154h008_v3_init_seq(struct st7305 *st7305)
+static int ydp154h008_v3_post_init(struct st7305 *st7305)
 {
-	struct mipi_dbi *dbi = st7305->dbi;
+	struct st7305_dbi_context ctx = { .dbi = st7305->dbi };
 
-	mipi_dbi_command(dbi, 0xD6, 0x17, 0x02); // NVM Load Control
-	// Gate Voltage Setting, VGH: 12V, VGL: -6V
-	mipi_dbi_command(dbi, 0xC0, 0x08, 0x02);
-	// VSHP Setting (4.8V)
-	mipi_dbi_command(dbi, 0xC1, 0X19, 0X19, 0X19, 0X19);
-	// VSLP Setting (0.98V)
-	mipi_dbi_command(dbi, 0xC2, 0X31, 0X31, 0X31, 0X31);
-	// VSHN Setting (-3.6V)
-	mipi_dbi_command(dbi, 0xC4, 0X19, 0X19, 0X19, 0X19);
-	// VSLN Setting (0.22V)
-	mipi_dbi_command(dbi, 0xC5, 0X27, 0X27, 0X27, 0X27);
-	// mipi_dbi_command(dbi, 0xB3, 0xE5, 0xF6, 0x05, 0x46, 0x77, 0x77, 0x77,
-	// 		 0x77, 0x76, 0x45);
-	mipi_dbi_command(dbi, 0xB0, 0x32); // Gate Line Setting: 200 line
+	st7305_dbi_command_multi(&ctx, 0xd6, 0x17, 0x02); /* Load NVM */
+	/* Gate voltage (VGH 12 V, VGL -6 V) and source voltages */
+	st7305_dbi_command_multi(&ctx, 0xc0, 0x08, 0x02);
+	st7305_dbi_command_multi(&ctx, 0xc1, 0x19, 0x19, 0x19, 0x19);
+	st7305_dbi_command_multi(&ctx, 0xc2, 0x31, 0x31, 0x31, 0x31);
+	st7305_dbi_command_multi(&ctx, 0xc4, 0x19, 0x19, 0x19, 0x19);
+	st7305_dbi_command_multi(&ctx, 0xc5, 0x27, 0x27, 0x27, 0x27);
+	st7305_dbi_command_multi(&ctx, 0xb0, 0x32); /* 200 gate lines */
 
-	return 0;
+	return ctx.accum_err;
 }
 
 static const struct drm_display_mode ydp154h008_v3_mode = {
@@ -460,21 +548,19 @@ static const struct st7305_panel_desc ydp154h008_v3_desc = {
 
 	.bufsize = 51 * 100,
 
-	.init_seq = ydp154h008_v3_init_seq,
+	.post_init = ydp154h008_v3_post_init,
 	.draw_pixel = st7305_draw_pixel,
 };
 
-static int ydp213h001_v3_init_seq(struct st7305 *st7305)
+static int ydp213h001_v3_post_init(struct st7305 *st7305)
 {
-	struct mipi_dbi *dbi = st7305->dbi;
+	struct st7305_dbi_context ctx = { .dbi = st7305->dbi };
 
-	mipi_dbi_command(dbi, 0xD6, 0x17, 0x02); // NVM Load Control
-	mipi_dbi_command(dbi, 0xC0, 0x0E, 0x05); // Gate Voltage Setting
-	// mipi_dbi_command(dbi, 0xB2, 0x15); // Frame Rate Control
+	st7305_dbi_command_multi(&ctx, 0xd6, 0x17, 0x02); /* Load NVM */
+	st7305_dbi_command_multi(&ctx, 0xc0, 0x0e, 0x05); /* Gate voltage */
+	st7305_dbi_command_multi(&ctx, 0xb0, 0x3f); /* 252 gate lines */
 
-	mipi_dbi_command(dbi, 0xB0, 0x3F); // Gate Line Setting: 252 line
-
-	return 0;
+	return ctx.accum_err;
 }
 
 static const struct drm_display_mode ydp213h001_v3_mode = {
@@ -497,23 +583,20 @@ static const struct st7305_panel_desc ydp213h001_v3_desc = {
 
 	.bufsize = 33 * 125,
 
-	.init_seq = ydp213h001_v3_init_seq,
+	.post_init = ydp213h001_v3_post_init,
 	.draw_pixel = st7305_draw_pixel,
 };
 
-static int ydp290h001_v3_init_seq(struct st7305 *st7305)
+static int ydp290h001_v3_post_init(struct st7305 *st7305)
 {
-	struct mipi_dbi *dbi = st7305->dbi;
+	struct st7305_dbi_context ctx = { .dbi = st7305->dbi };
 
-	mipi_dbi_command(dbi, 0xD6, 0x17, 0x02); // NVM Load Control
+	st7305_dbi_command_multi(&ctx, 0xd6, 0x17, 0x02); /* Load NVM */
+	st7305_dbi_command_multi(&ctx, 0xd8, 0xa6, 0xe9);
+	st7305_dbi_command_multi(&ctx, 0xb2, 0x12); /* HPM 32 Hz, LPM 1 Hz */
+	st7305_dbi_command_multi(&ctx, 0xb0, 0x60); /* 384 gate lines */
 
-	mipi_dbi_command(dbi, 0xD8, 0xA6, 0xE9);
-	// Frame Rate Control
-	mipi_dbi_command(dbi, 0xB2, 0x12); // HPM=32hz ; LPM=1hz
-
-	mipi_dbi_command(dbi, 0xB0, 0x60); // Gate Line Setting: 384 line
-
-	return 0;
+	return ctx.accum_err;
 }
 
 static const struct drm_display_mode ydp290h001_v3_mode = {
@@ -536,31 +619,74 @@ static const struct st7305_panel_desc ydp290h001_v3_desc = {
 
 	.bufsize = 42 * 192,
 
-	.init_seq = ydp290h001_v3_init_seq,
+	.post_init = ydp290h001_v3_post_init,
 	.draw_pixel = st7305_draw_pixel,
 };
 
-static int w420hc018mono_12z_init_seq(struct st7305 *st7305)
+static int w420hc018mono_12z_init(struct st7305 *st7305)
 {
+	const struct st7305_panel_desc *desc = st7305->desc;
 	struct mipi_dbi *dbi = st7305->dbi;
+	struct st7305_dbi_context ctx = { .dbi = dbi };
 
-	mipi_dbi_command(dbi, 0xD6, 0x17, 0x02); // NVM Load Control
-	mipi_dbi_command(dbi, 0xC0, 0x11, 0x04); // Gate Voltage Setting
+	gpiod_set_raw_value_cansleep(dbi->reset, 1);
+	usleep_range(10000, 11000);
+	st7305_reset(dbi);
 
-	mipi_dbi_command(dbi, 0xC1, 0x37, 0x37, 0x37,
-			 0x37); // VSHP Setting (4.8V)
-	mipi_dbi_command(dbi, 0xC2, 0x19, 0x19, 0x19,
-			 0x19); // VSLP Setting (0.5V)
-	mipi_dbi_command(dbi, 0xC4, 0x41, 0x41, 0x41,
-			 0x41); // VSHN Setting (-3.8V)
-	mipi_dbi_command(dbi, 0xC5, 0x19, 0x19, 0x19,
-			 0x19); // VSLN Setting (0.5V)
+	st7305_dbi_command_multi(&ctx, 0xd6, 0x17, 0x02); /* Load NVM */
+	st7305_dbi_command_multi(&ctx, 0xd1, 0x01); /* Enable booster */
 
-	mipi_dbi_command(dbi, 0x35, 0x00);
-	mipi_dbi_command(dbi, 0xD8, 0xA6, 0xE9);
-	mipi_dbi_command(dbi, 0xB0, 0x64); // Gate Line Setting: 400 line
+	/* Gate and source voltages */
+	st7305_dbi_command_multi(&ctx, 0xc0, 0x11, 0x04);
+	st7305_dbi_command_multi(&ctx, 0xc1, 0x41, 0x41, 0x41, 0x41);
+	st7305_dbi_command_multi(&ctx, 0xc2, 0x19, 0x19, 0x19, 0x19);
+	st7305_dbi_command_multi(&ctx, 0xc4, 0x41, 0x41, 0x41, 0x41);
+	st7305_dbi_command_multi(&ctx, 0xc5, 0x19, 0x19, 0x19, 0x19);
 
-	return 0;
+	/* Oscillator and frame rate (HPM 32 Hz, LPM 1 Hz) */
+	st7305_dbi_command_multi(&ctx, 0xd8, 0xa6, 0xe9);
+	st7305_dbi_command_multi(&ctx, 0xb2, 0x12);
+
+	/* Gate equalization in HPM and LPM */
+	st7305_dbi_command_multi(&ctx, 0xb3, 0xe5, 0xf6, 0x05, 0x46, 0x77,
+				 0x77, 0x77, 0x77, 0x76, 0x45);
+	st7305_dbi_command_multi(&ctx, 0xb4, 0x05, 0x46, 0x77, 0x77, 0x77,
+				 0x77, 0x76, 0x45);
+
+	/* Gate timing, source equalization and 400 gate lines */
+	st7305_dbi_command_multi(&ctx, 0x62, 0x32, 0x03, 0x1f);
+	st7305_dbi_command_multi(&ctx, 0xb7, 0x13);
+	st7305_dbi_command_multi(&ctx, 0xb0, 0x64);
+
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_EXIT_SLEEP_MODE);
+	if (ctx.accum_err)
+		return ctx.accum_err;
+	msleep(255);
+
+	/* Display format and polarity */
+	st7305_dbi_command_multi(&ctx, 0xc9, 0x00);
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_ADDRESS_MODE,
+				 ST7305_W420_ADDRESS_MODE);
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_PIXEL_FORMAT, 0x11);
+	st7305_dbi_command_multi(&ctx, 0xb9, 0x20);
+	st7305_dbi_command_multi(&ctx, 0xb8, 0x29);
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_EXIT_INVERT_MODE);
+
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_COLUMN_ADDRESS,
+				 desc->caset[0], desc->caset[1]);
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_PAGE_ADDRESS,
+				 desc->raset[0], desc->raset[1]);
+
+	if (st7305->te)
+		st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_TEAR_ON, 0x00);
+	else
+		st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_TEAR_OFF);
+
+	st7305_dbi_command_multi(&ctx, 0xd0, 0xff); /* Auto power down */
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_EXIT_IDLE_MODE); /* High power mode */
+	st7305_dbi_command_multi(&ctx, MIPI_DCS_SET_DISPLAY_ON);
+
+	return ctx.accum_err;
 }
 
 static const struct drm_display_mode w420hc018mono_12z_mode = {
@@ -570,42 +696,40 @@ static const struct drm_display_mode w420hc018mono_12z_mode = {
 static const struct st7305_panel_desc w420hc018mono_12z_desc = {
 	.mode = &w420hc018mono_12z_mode,
 
-	.caset[0] = 0x05,
-	.caset[1] = 0x36,
+	.caset[0] = 0x12,
+	.caset[1] = 0x2a,
 
 	.raset[0] = 0x00,
 	.raset[1] = 0xC7,
 
-	.left_offset = 144,
-
-	.page_size = 150,
+	.page_size = 75,
 	.page_count = 200,
 
-	.bufsize = 150 * 200,
+	.bufsize = 75 * 200,
+	.set_bit_is_black = true,
+	.partial_refresh = true,
 
-	.init_seq = w420hc018mono_12z_init_seq,
+	.init = w420hc018mono_12z_init,
 	.draw_pixel = st7305_draw_pixel,
 };
 
-static int ydp420h001_v3_init_seq(struct st7305 *st7305)
+static int ydp420h001_v3_post_init(struct st7305 *st7305)
 {
-	struct mipi_dbi *dbi = st7305->dbi;
+	struct st7305_dbi_context ctx = { .dbi = st7305->dbi };
 
-	mipi_dbi_command(dbi, 0xD6, 0x17, 0x02); // NVM Load Control
-	mipi_dbi_command(dbi, 0xC0, 0x11, 0x04); // Gate Voltage Setting
-	// VSHP Setting (4.8V)
-	mipi_dbi_command(dbi, 0xC1, 0x37, 0X37, 0X37, 0X37);
-	// VSLP Setting (0.5V)
-	mipi_dbi_command(dbi, 0xC2, 0X19, 0X19, 0X19, 0X19);
-	// VSHN Setting (-3.8V)
-	mipi_dbi_command(dbi, 0xC4, 0X41, 0X41, 0X41, 0X41);
-	// VSLN Setting (0.5V)
-	mipi_dbi_command(dbi, 0xC5, 0X19, 0X19, 0X19, 0X19);
+	st7305_dbi_command_multi(&ctx, 0xd6, 0x17, 0x02); /* Load NVM */
+	/* Gate and source voltages */
+	st7305_dbi_command_multi(&ctx, 0xc0, 0x11, 0x04);
+	st7305_dbi_command_multi(&ctx, 0xc1, 0x37, 0x37, 0x37, 0x37);
+	st7305_dbi_command_multi(&ctx, 0xc2, 0x19, 0x19, 0x19, 0x19);
+	st7305_dbi_command_multi(&ctx, 0xc4, 0x41, 0x41, 0x41, 0x41);
+	st7305_dbi_command_multi(&ctx, 0xc5, 0x19, 0x19, 0x19, 0x19);
+	st7305_dbi_command_multi(&ctx, 0xb0, 0x64); /* 400 gate lines */
 
-	mipi_dbi_command(dbi, 0xB0, 0x64); // Gate Line Setting: 400 line
-
-	return 0;
+	return ctx.accum_err;
 }
+
+#undef st7305_dbi_command_multi
 
 static const struct drm_display_mode ydp420h001_v3_mode = {
 	DRM_SIMPLE_MODE(300, 400, 64, 85),
@@ -627,7 +751,7 @@ static const struct st7305_panel_desc ydp420h001_v3_desc = {
 
 	.bufsize = 150 * 200,
 
-	.init_seq = ydp420h001_v3_init_seq,
+	.post_init = ydp420h001_v3_post_init,
 
 	/*
 	 * The ST7306 supports multi-color displays, and while its internal
@@ -696,8 +820,13 @@ static int st7305_probe(struct spi_device *spi)
 	int ret;
 	int irq;
 
+	device_property_read_u32(dev, "rotation", &rotation);
+	if (rotation)
+		return dev_err_probe(dev, -EINVAL, "Unsupported rotation: %u\n",
+				     rotation);
+
 	st7305 = devm_kzalloc(dev, sizeof(*st7305), GFP_KERNEL);
-	if (IS_ERR(st7305))
+	if (!st7305)
 		return -ENOMEM;
 
 	dbidev = devm_drm_dev_alloc(dev, &st7305_driver, struct mipi_dbi_dev,
@@ -723,6 +852,11 @@ static int st7305_probe(struct spi_device *spi)
 	width = mode->hdisplay;
 	height = mode->vdisplay;
 	bufsize = st7305->desc->bufsize;
+	st7305->scanline = devm_kmalloc_array(dev, width, sizeof(*st7305->scanline),
+					      GFP_KERNEL);
+	if (!st7305->scanline)
+		return -ENOMEM;
+
 	dev_info(dev, "bufsize: %zu (bytes)\n", bufsize);
 
 	dbi->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
@@ -731,24 +865,23 @@ static int st7305_probe(struct spi_device *spi)
 		return PTR_ERR(dbi->reset);
 	}
 
-	st7305->te = devm_gpiod_get(dev, "te", GPIOD_IN);
-	if (IS_ERR(st7305->te)) {
-		DRM_DEV_INFO(dev, "Device doesn't support TE\b");
-		st7305->te = NULL;
-	}
+	st7305->te = devm_gpiod_get_optional(dev, "te", GPIOD_IN);
+	if (IS_ERR(st7305->te))
+		return dev_err_probe(dev, PTR_ERR(st7305->te), "Failed to get TE GPIO\n");
 
 	if (st7305->te) {
 		dev_info(dev, "Device supports TE\n");
-		init_completion(&st7305->refresh_done);
+		init_waitqueue_head(&st7305->te_wq);
+		atomic_set(&st7305->te_seq, 0);
 
 		irq = gpiod_to_irq(st7305->te);
-		ret = devm_request_threaded_irq(
-			dev, irq, NULL, st7305_irq_handler,
-			IRQF_TRIGGER_RISING | IRQF_ONESHOT, DRV_NAME "-te",
-			st7305);
+		if (irq < 0)
+			return dev_err_probe(dev, irq, "Failed to get TE IRQ\n");
 
+		ret = devm_request_irq(dev, irq, st7305_irq_handler,
+				       IRQF_TRIGGER_RISING, DRV_NAME "-te", st7305);
 		if (ret)
-			return ret;
+			return dev_err_probe(dev, ret, "Failed to request TE IRQ\n");
 	}
 
 	/*
@@ -766,9 +899,6 @@ static int st7305_probe(struct spi_device *spi)
 		return PTR_ERR(dc);
 	}
 
-	device_property_read_u32(dev, "rotation", &rotation);
-	dev_info(dev, "rotation: %d\n", rotation);
-
 	ret = mipi_dbi_spi_init(spi, dbi, dc);
 	if (ret)
 		return ret;
@@ -779,18 +909,17 @@ static int st7305_probe(struct spi_device *spi)
 	ret = mipi_dbi_dev_init_with_formats(dbidev, &st7305_pipe_funcs,
 					     st7305_formats,
 					     ARRAY_SIZE(st7305_formats), mode,
-					     rotation, bufsize);
+					     0, bufsize);
 	if (ret)
 		return ret;
 
+	drm->mode_config.helper_private = &st7305_mode_config_helpers;
 	drm_mode_config_reset(drm);
 
+	spi_set_drvdata(spi, st7305);
 	ret = drm_dev_register(drm, 0);
 	if (ret)
 		return ret;
-
-	spi_set_drvdata(spi, st7305);
-	dev_set_drvdata(dev, st7305);
 
 	drm_fbdev_generic_setup(drm, 0);
 
