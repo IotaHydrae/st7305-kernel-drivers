@@ -166,6 +166,8 @@ adb reboot
 
 ### 4. 构建并测试 st7305 驱动程序
 
+W420 的移动竖条、灰阶抖动和文字对照工具见 [屏幕目视测试](tests/README.md)。
+
 ```bash
 cd ~/luckfox/st7305-kernel-drivers
 make && adb push st7305_tinydrm.ko /tmp

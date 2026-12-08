@@ -1,18 +1,31 @@
 CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra
 BUILD_DIR ?= build
+FREETYPE_CFLAGS = $(shell pkg-config --cflags freetype2)
+FREETYPE_LIBS = $(shell pkg-config --libs freetype2)
+DRM_CFLAGS ?= $(shell pkg-config --cflags libdrm)
 
-.PHONY: all check clean
-all: $(BUILD_DIR)/atkinson-test
+.PHONY: all clean
+all: $(BUILD_DIR)/text-card $(BUILD_DIR)/stripes $(BUILD_DIR)/dirtyfb
 
+.PHONY: check
 check: $(BUILD_DIR)/atkinson-test
 	$<
 
 $(BUILD_DIR):
 	mkdir -p $@
 
+$(BUILD_DIR)/text-card: text-card.c ../dither.c ../dither.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -std=c11 -Iinclude -I.. $(FREETYPE_CFLAGS) text-card.c ../dither.c $(FREETYPE_LIBS) -o $@
+
+$(BUILD_DIR)/stripes: stripes.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -std=c11 $< -o $@
+
+$(BUILD_DIR)/dirtyfb: dirtyfb.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -std=c11 $(DRM_CFLAGS) $< -o $@
+
 $(BUILD_DIR)/atkinson-test: atkinson-test.c ../dither.c ../dither.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -std=c11 -Iinclude -I.. atkinson-test.c ../dither.c -o $@
 
 clean:
-	rm -f $(BUILD_DIR)/atkinson-test
+	rm -f $(BUILD_DIR)/text-card $(BUILD_DIR)/stripes $(BUILD_DIR)/dirtyfb $(BUILD_DIR)/atkinson-test
