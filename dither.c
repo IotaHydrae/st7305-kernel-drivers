@@ -199,6 +199,8 @@ const char *dither_get_name(u8 type)
 		return "bayer16x16";
 	case DITHER_TYPE_BLUE_NOISE_32X32:
 		return "blue_noise32x32";
+	case DITHER_TYPE_ATKINSON:
+		return "atkinson";
 	default:
 		return "invalid";
 	}
@@ -210,7 +212,7 @@ void dither_gray8_to_bw(u8 type, const u8 *src, u8 *dst, int width, int height)
 	int y;
 
 	if (!src || !dst || width <= 0 || height <= 0 ||
-	    type == DITHER_TYPE_NONE || type >= DITHER_TYPE_MAX)
+	    type == DITHER_TYPE_NONE || type >= DITHER_TYPE_ATKINSON)
 		return;
 
 	for (y = 0; y < height; y++) {
@@ -225,4 +227,27 @@ void dither_gray8_row_to_bw(u8 type, u8 *gray, unsigned int width,
 			    unsigned int x, unsigned int y)
 {
 	dither_gray8_row(type, gray, gray, width, x, y);
+}
+
+void dither_atkinson_row(u8 *gray, unsigned int width, int *errors[3])
+{
+	unsigned int x;
+
+	for (x = 0; x < width; x++) {
+		int value = gray[x] + errors[0][x];
+		int pixel = value >= 128 ? 255 : 0;
+		int error = (value - pixel) / 8;
+
+		gray[x] = pixel;
+		if (width - x > 1)
+			errors[0][x + 1] += error;
+		if (width - x > 2)
+			errors[0][x + 2] += error;
+		if (x > 0)
+			errors[1][x - 1] += error;
+		errors[1][x] += error;
+		if (width - x > 1)
+			errors[1][x + 1] += error;
+		errors[2][x] += error;
+	}
 }

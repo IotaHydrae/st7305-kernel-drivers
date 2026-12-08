@@ -179,8 +179,9 @@ adb shell 'insmod /tmp/st7305_tinydrm.ko'
 ##### **dither_type**
 
 支持 `0`（关闭，默认）、`1`（Bayer 4×4）、`2`（Bayer 16×16）和
-`3`（32×32 蓝噪声）。蓝噪声可减轻照片和渐变里的网格纹。
-切换后，下次刷新会重画整屏。W420 支持局部刷新。
+`3`（32×32 蓝噪声）和 `4`（Atkinson）。蓝噪声可减轻照片和渐变里的网格纹。
+切换后，下次刷新会重画整屏。Atkinson 为了保持误差扩散结果一致，
+每次更新都会重新计算和发送整屏；其他模式在 W420 上仍支持局部刷新。
 
 ```bash
 echo 3 > /sys/class/spi_master/spi0/spi0.0/config/dither_type

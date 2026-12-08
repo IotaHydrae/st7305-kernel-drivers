@@ -157,9 +157,10 @@ adb shell 'insmod /tmp/st7305_tinydrm.ko'
 #### Dithering
 
 Set `config/dither_type` on the panel's SPI device to `0` (off, default),
-`1` (Bayer 4×4), `2` (Bayer 16×16), or `3` (32×32 blue noise).
+`1` (Bayer 4×4), `2` (Bayer 16×16), `3` (32×32 blue noise), or `4` (Atkinson).
 Changing the mode takes effect on the next refresh, which redraws the full
-screen. W420 supports partial updates.
+screen. Atkinson recomputes and sends the full screen on every update to keep
+error diffusion consistent. Other modes can still use partial W420 updates.
 
 ```sh
 echo 3 > /sys/class/spi_master/spi0/spi0.0/config/dither_type

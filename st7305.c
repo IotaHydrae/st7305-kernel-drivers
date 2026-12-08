@@ -62,6 +62,7 @@ struct st7305 {
 	bool panel_ready;
 	bool needs_full_refresh;
 	__le32 *scanline;
+	int *dither_errors;
 
 	const struct st7305_panel_desc *desc;
 };
@@ -277,9 +278,17 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 	__le32 *line = st7305->scanline;
 	u8 polarity = desc->set_bit_is_black ? 0xff : 0;
 	u8 *gray = (u8 *)line;
+	int *errors[3];
 	const u8 *src;
 	unsigned int x;
 	int y;
+
+	if (dither_type == DITHER_TYPE_ATKINSON) {
+		memset(st7305->dither_errors, 0, 3 * width * sizeof(*errors[0]));
+		errors[0] = st7305->dither_errors;
+		errors[1] = errors[0] + width;
+		errors[2] = errors[1] + width;
+	}
 
 	src = vaddr + fb->offsets[0] + clip->y1 * fb->pitches[0] +
 	      clip->x1 * sizeof(*line);
@@ -294,7 +303,15 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 
 			gray[x] = (3 * r + 6 * g + b) / 10;
 		}
-		if (dither_type != DITHER_TYPE_NONE) {
+		if (dither_type == DITHER_TYPE_ATKINSON) {
+			int *old = errors[0];
+
+			dither_atkinson_row(gray, width, errors);
+			errors[0] = errors[1];
+			errors[1] = errors[2];
+			errors[2] = old;
+			memset(errors[2], 0, width * sizeof(*errors[2]));
+		} else if (dither_type != DITHER_TYPE_NONE) {
 			dither_gray8_row_to_bw(dither_type, gray, width, clip->x1, y);
 		}
 
@@ -426,7 +443,15 @@ static bool st7305_requires_full_refresh(const struct st7305 *st7305,
 	if (dither_type != st7305->last_dither_type)
 		return true;
 
-	return dither_type != DITHER_TYPE_NONE && !st7305->desc->partial_refresh;
+	switch (dither_type) {
+	case DITHER_TYPE_NONE:
+		return false;
+	case DITHER_TYPE_ATKINSON:
+		/* Error diffusion must start at the top-left corner. */
+		return true;
+	default:
+		return !st7305->desc->partial_refresh;
+	}
 }
 
 static void st7305_pipe_update(struct drm_simple_display_pipe *pipe,
@@ -855,6 +880,10 @@ static int st7305_probe(struct spi_device *spi)
 	st7305->scanline = devm_kmalloc_array(dev, width, sizeof(*st7305->scanline),
 					      GFP_KERNEL);
 	if (!st7305->scanline)
+		return -ENOMEM;
+	st7305->dither_errors = devm_kmalloc_array(dev, 3 * width,
+						   sizeof(*st7305->dither_errors), GFP_KERNEL);
+	if (!st7305->dither_errors)
 		return -ENOMEM;
 
 	dev_info(dev, "bufsize: %zu (bytes)\n", bufsize);
