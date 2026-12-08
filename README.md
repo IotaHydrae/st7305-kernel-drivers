@@ -178,19 +178,12 @@ adb shell 'insmod /tmp/st7305_tinydrm.ko'
 
 ##### **dither_type**
 
-参考 [dither.h](./dither.h) 头文件中的取值，这是一个示例，未来可能支持更多抖动算法
-
-```c
-enum {
-	DITHER_TYPE_NONE,
-	DITHER_TYPE_BAYER_4X4,
-	DITHER_TYPE_BAYER_16X16,
-	DITHER_TYPE_MAX,
-};
-```
+支持 `0`（关闭，默认）、`1`（Bayer 4×4）、`2`（Bayer 16×16）和
+`3`（32×32 蓝噪声）。蓝噪声可减轻照片和渐变里的网格纹。
+切换后，下次刷新会重画整屏。W420 支持局部刷新。
 
 ```bash
-echo 2 > /sys/class/spi_master/spi0/spi0.0/config/dither_type
+echo 3 > /sys/class/spi_master/spi0/spi0.0/config/dither_type
 ```
 
 ---

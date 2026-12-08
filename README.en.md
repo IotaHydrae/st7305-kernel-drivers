@@ -154,6 +154,17 @@ adb shell 'insmod /tmp/st7305_tinydrm.ko'
 
 #### 4.1 (TODO) Run lvgl demo
 
+#### Dithering
+
+Set `config/dither_type` on the panel's SPI device to `0` (off, default),
+`1` (Bayer 4×4), `2` (Bayer 16×16), or `3` (32×32 blue noise).
+Changing the mode takes effect on the next refresh, which redraws the full
+screen. W420 supports partial updates.
+
+```sh
+echo 3 > /sys/class/spi_master/spi0/spi0.0/config/dither_type
+```
+
 ## References
 
 1. [kernel 5.10.160 source](https://elixir.bootlin.com/linux/v5.10.160/source)
