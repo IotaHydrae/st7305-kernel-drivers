@@ -5,41 +5,16 @@
  * Copyright (c) 2025 Wooden Chair <hua.zheng@embeddedboys.com>
  */
 
-#include <linux/kernel.h>
+#include <linux/export.h>
 
 #include "dither.h"
 
-struct dither {
-	u8 idx;
-	const char *name;
-	void (*algo)(const u8 *src, u8 *dst, int width, int height);
-};
-
-#define DEFINE_DITHER(i, n, func)                 \
-	{                                         \
-		.idx = i, .name = n, .algo = func \
-	}
-
 static const u8 bayer4x4[4][4] = {
-	{ 0x00, 0x80, 0x20, 0xA0 },
-	{ 0xC0, 0x40, 0xE0, 0x60 },
-	{ 0x30, 0xB0, 0x10, 0x90 },
-	{ 0xF0, 0x70, 0xD0, 0x50 },
+	{ 0x07, 0x87, 0x27, 0xA7 },
+	{ 0xC7, 0x47, 0xE7, 0x67 },
+	{ 0x37, 0xB7, 0x17, 0x97 },
+	{ 0xF7, 0x77, 0xD7, 0x57 },
 };
-
-static void __maybe_unused bayer_dither_4x4_gray8_to_bw(const u8 *src, u8 *dst,
-							int width, int height)
-{
-	int x, y, idx;
-	u8 threshold;
-	for (y = 0; y < height; y++) {
-		for (x = 0; x < width; x++) {
-			idx = y * width + x;
-			threshold = bayer4x4[y & 0x03][x & 0x03];
-			dst[idx] = (src[idx] > threshold) ? 0xFF : 0x00;
-		}
-	}
-}
 
 static const u8 bayer16x16[16][16] = {
 	{ 0x00, 0x80, 0x20, 0xA0, 0x08, 0x88, 0x28, 0xA8, 0x02, 0x82, 0x22,
@@ -52,8 +27,8 @@ static const u8 bayer16x16[16][16] = {
 	  0x52, 0xFA, 0x7A, 0xDA, 0x5A },
 	{ 0x0C, 0x8C, 0x2C, 0xAC, 0x04, 0x84, 0x24, 0xA4, 0x0E, 0x8E, 0x2E,
 	  0xAE, 0x06, 0x86, 0x26, 0xA6 },
-	{ 0xCC, 0x4C, 0xEC, 0x6C, 0xC4, 0x44, 0xE4, 0x64, 0xCE, 0x8E, 0x2E,
-	  0xAE, 0x06, 0x86, 0x26, 0xA6 },
+	{ 0xCC, 0x4C, 0xEC, 0x6C, 0xC4, 0x44, 0xE4, 0x64, 0xCE, 0x4E, 0xEE,
+	  0x6E, 0xC6, 0x46, 0xE6, 0x66 },
 	{ 0x3C, 0xBC, 0x1C, 0x9C, 0x34, 0xB4, 0x14, 0x94, 0x3E, 0xBE, 0x1E,
 	  0x9E, 0x36, 0xB6, 0x16, 0x96 },
 	{ 0xFC, 0x7C, 0xDC, 0x5C, 0xF4, 0x74, 0xD4, 0x54, 0xFE, 0x7E, 0xDE,
@@ -76,50 +51,68 @@ static const u8 bayer16x16[16][16] = {
 	  0x5D, 0xF5, 0x75, 0xD5, 0x55 }
 };
 
-static void __maybe_unused bayer_dither_16x16_gray8_to_bw(const u8 *src,
-							  u8 *dst, int width,
-							  int height)
+static void dither_gray8_row(u8 type, const u8 *src, u8 *dst,
+			     unsigned int width, unsigned int x, unsigned int y)
 {
-	int x, y, idx;
-	u8 threshold;
-	for (y = 0; y < height; y++) {
-		for (x = 0; x < width; x++) {
-			idx = y * width + x;
-			threshold = bayer16x16[y & 0x0F][x & 0x0F];
-			dst[idx] = (src[idx] > threshold) ? 0xFF : 0x00;
-		}
+	const u8 *thresholds;
+	unsigned int mask;
+	unsigned int i;
+
+	switch (type) {
+	case DITHER_TYPE_BAYER_4X4:
+		mask = 3;
+		thresholds = bayer4x4[y & mask];
+		break;
+	case DITHER_TYPE_BAYER_16X16:
+		mask = 15;
+		thresholds = bayer16x16[y & mask];
+		break;
+	default:
+		return;
+	}
+
+	for (i = 0; i < width; i++) {
+		u8 gray = src[i];
+
+		/* Pure white must pass even the highest Bayer threshold. */
+		dst[i] = gray == 0xff || gray > thresholds[(x + i) & mask] ?
+			 0xff : 0x00;
 	}
 }
 
-static const struct dither supported_ditherings[] = {
-	{ /* Reserved*/ },
-	DEFINE_DITHER(DITHER_TYPE_BAYER_4X4, "bayer4x4",
-		      bayer_dither_4x4_gray8_to_bw),
-	DEFINE_DITHER(DITHER_TYPE_BAYER_16X16, "bayer16x16",
-		      bayer_dither_16x16_gray8_to_bw),
-	{}
-};
-
 const char *dither_get_name(u8 type)
 {
-	if (type >= DITHER_TYPE_MAX)
-		return "invalid";
-
-	if (!supported_ditherings[type].name)
+	switch (type) {
+	case DITHER_TYPE_NONE:
 		return "unknown";
-
-	return supported_ditherings[type].name;
+	case DITHER_TYPE_BAYER_4X4:
+		return "bayer4x4";
+	case DITHER_TYPE_BAYER_16X16:
+		return "bayer16x16";
+	default:
+		return "invalid";
+	}
 }
 EXPORT_SYMBOL(dither_get_name);
 
 void dither_gray8_to_bw(u8 type, const u8 *src, u8 *dst, int width, int height)
 {
-	if (unlikely(type >= DITHER_TYPE_MAX))
+	int y;
+
+	if (!src || !dst || width <= 0 || height <= 0 ||
+	    type == DITHER_TYPE_NONE || type >= DITHER_TYPE_MAX)
 		return;
 
-	if (!src || !dst || !supported_ditherings[type].algo)
-		return;
-
-	supported_ditherings[type].algo(src, dst, width, height);
+	for (y = 0; y < height; y++) {
+		dither_gray8_row(type, src, dst, width, 0, y);
+		src += width;
+		dst += width;
+	}
 }
 EXPORT_SYMBOL(dither_gray8_to_bw);
+
+void dither_gray8_row_to_bw(u8 type, u8 *gray, unsigned int width,
+			    unsigned int x, unsigned int y)
+{
+	dither_gray8_row(type, gray, gray, width, x, y);
+}

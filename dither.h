@@ -11,6 +11,9 @@ enum {
 };
 
 const char *dither_get_name(u8 type);
+/* The generic helpers support the stateless threshold-based modes only. */
 void dither_gray8_to_bw(u8 type, const u8 *src, u8 *dst, int width, int height);
+void dither_gray8_row_to_bw(u8 type, u8 *gray, unsigned int width,
+			    unsigned int x, unsigned int y);
 
 #endif /* __DETHER_H */
