@@ -54,7 +54,6 @@ struct st7305 {
 	struct gpio_desc *te;
 	atomic_t te_seq;
 	wait_queue_head_t te_wq;
-	int te_timeout_seq;
 	bool te_timed_out;
 
 	u8 dither_type;
@@ -350,24 +349,20 @@ static void st7305_wait_te(struct st7305 *st7305)
 {
 	int seq;
 
-	if (!st7305->te)
+	/* Retry TE only after the panel is reinitialized. */
+	if (!st7305->te || st7305->te_timed_out)
 		return;
 
 	seq = atomic_read(&st7305->te_seq);
-	/* After a timeout, only resume waiting once TE pulses return. */
-	if (st7305->te_timed_out && seq == st7305->te_timeout_seq)
-		return;
 
 	/* An IRQ after the snapshot counts even if it arrives before we sleep. */
 	if (!wait_event_timeout(st7305->te_wq,
 				atomic_read(&st7305->te_seq) != seq,
 				msecs_to_jiffies(ST7305_TE_TIMEOUT_MS))) {
-		st7305->te_timeout_seq = seq;
 		st7305->te_timed_out = true;
-		dev_warn_ratelimited(st7305->dev, "TE wait timeout (%u ms)\n",
-				     ST7305_TE_TIMEOUT_MS);
-	} else {
-		st7305->te_timed_out = false;
+		dev_warn(st7305->dev,
+			 "TE wait timed out after %d ms; skipping TE until panel reinit\n",
+			 ST7305_TE_TIMEOUT_MS);
 	}
 }
 
