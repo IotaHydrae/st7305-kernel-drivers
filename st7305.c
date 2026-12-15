@@ -310,12 +310,19 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 	}
 }
 
+struct st7305_damage {
+	struct drm_rect bounds;
+	struct drm_rect clips[8];
+	unsigned int count;
+};
+
 static int st7305_buf_copy(void *dst, struct drm_framebuffer *fb,
-			   struct drm_rect *clip, u8 dither_type)
+			   const struct st7305_damage *damage, u8 dither_type)
 {
 	struct drm_gem_cma_object *cma_obj = drm_fb_cma_get_gem_obj(fb, 0);
 	struct dma_buf_attachment *import_attach = cma_obj->base.import_attach;
 	void *src = cma_obj->vaddr;
+	unsigned int i;
 	int ret;
 
 	if (import_attach) {
@@ -325,7 +332,10 @@ static int st7305_buf_copy(void *dst, struct drm_framebuffer *fb,
 			return ret;
 	}
 
-	st7305_xrgb8888_to_mono(dst, src, fb, clip, dither_type);
+	if (!damage->count)
+		st7305_xrgb8888_to_mono(dst, src, fb, &damage->bounds, dither_type);
+	for (i = 0; i < damage->count; i++)
+		st7305_xrgb8888_to_mono(dst, src, fb, &damage->clips[i], dither_type);
 
 	if (import_attach)
 		return dma_buf_end_cpu_access(import_attach->dmabuf, DMA_FROM_DEVICE);
@@ -358,9 +368,10 @@ static void st7305_wait_te(struct st7305 *st7305)
 		 ST7305_TE_TIMEOUT_MS);
 }
 
-static void st7305_fb_dirty(struct drm_framebuffer *fb, struct drm_rect *rect,
-			    u8 dither_type)
+static void st7305_fb_dirty(struct drm_framebuffer *fb,
+			    const struct st7305_damage *damage, u8 dither_type)
 {
+	const struct drm_rect *rect = &damage->bounds;
 	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(fb->dev);
 	struct mipi_dbi *dbi = &dbidev->dbi;
 	struct st7305 *st7305 = dbi_to_st7305(&dbidev->dbi);
@@ -381,7 +392,7 @@ static void st7305_fb_dirty(struct drm_framebuffer *fb, struct drm_rect *rect,
 	DRM_DEBUG_KMS("Flushing [FB:%d] " DRM_RECT_FMT "\n", fb->base.id,
 		      DRM_RECT_ARG(rect));
 
-	ret = st7305_buf_copy(dbidev->tx_buf, fb, rect, dither_type);
+	ret = st7305_buf_copy(dbidev->tx_buf, fb, damage, dither_type);
 	if (ret)
 		goto err_msg;
 
@@ -461,23 +472,40 @@ static void st7305_pipe_update(struct drm_simple_display_pipe *pipe,
 	struct drm_framebuffer *fb = state->fb;
 	const struct drm_display_mode *mode = st7305->desc->mode;
 	u8 dither_type = READ_ONCE(st7305->dither_type);
-	struct drm_rect rect;
+	struct st7305_damage damage;
+	struct drm_rect *rect = &damage.bounds;
+	bool full;
 
 	if (!pipe->crtc.state->active || !fb)
 		return;
 
-	if (st7305_requires_full_refresh(st7305, dither_type)) {
-		rect.x1 = 0;
-		rect.y1 = 0;
-		rect.x2 = fb->width;
-		rect.y2 = fb->height;
-	} else if (!drm_atomic_helper_damage_merged(old_state, state, &rect)) {
+	damage.count = 0;
+	full = st7305_requires_full_refresh(st7305, dither_type);
+	if (full) {
+		*rect = (struct drm_rect){ 0, 0, fb->width, fb->height };
+	} else if (!drm_atomic_helper_damage_merged(old_state, state, rect)) {
 		return;
 	}
 
-	st7305_rect_to_panel(&rect, dbidev->rotation, mode->hdisplay,
-			     mode->vdisplay);
-	st7305_fb_dirty(fb, &rect, dither_type);
+	st7305_rect_to_panel(rect, dbidev->rotation, mode->hdisplay, mode->vdisplay);
+	/* Keep one page window, but avoid reading gaps between sparse clips. */
+	if (!full && drm_plane_get_damage_clips_count(state) > 1 &&
+	    drm_plane_get_damage_clips_count(state) <= ARRAY_SIZE(damage.clips)) {
+		struct drm_atomic_helper_damage_iter iter;
+		struct drm_rect clip;
+		unsigned int area = 0;
+
+		drm_atomic_helper_damage_iter_init(&iter, old_state, state);
+		drm_atomic_for_each_plane_damage(&iter, &clip) {
+			area += drm_rect_width(&clip) * drm_rect_height(&clip);
+			st7305_rect_to_panel(&clip, dbidev->rotation, mode->hdisplay,
+					     mode->vdisplay);
+			damage.clips[damage.count++] = clip;
+		}
+		if (area >= drm_rect_width(rect) * drm_rect_height(rect))
+			damage.count = 0;
+	}
+	st7305_fb_dirty(fb, &damage, dither_type);
 }
 
 static const u32 st7305_formats[] = {
