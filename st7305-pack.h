@@ -26,6 +26,29 @@ static inline void st7305_trim_pages(const u8 *pixels, const u8 *sent,
 	}
 }
 
+/* XRGB8888 is B,G,R,X in memory. Only complete groups reach this path. */
+static inline unsigned int st7305_white(const u8 *p)
+{
+	return 3 * p[2] + 6 * p[1] + p[0] >= 1280;
+}
+
+static inline void st7305_pack_xrgb(u8 *dst, const u8 *row, unsigned int x,
+				    unsigned int y, unsigned int width,
+				    u8 page_size, u8 polarity)
+{
+	unsigned int parity = y & 1;
+	u8 mask = 0xaa >> parity;
+	u8 invert = polarity & mask;
+
+	dst += (y >> 1) * page_size + (x >> 2);
+	for (; width >= 4; width -= 4, row += 16, dst++) {
+		u8 bits = (st7305_white(row) << 7) | (st7305_white(row + 4) << 5) |
+			  (st7305_white(row + 8) << 3) | (st7305_white(row + 12) << 1);
+
+		*dst = (*dst & ~mask) | ((bits >> parity) ^ invert);
+	}
+}
+
 /* Update only the requested columns of one row in a shared page byte. */
 static inline void st7305_pack_edge(u8 *dst, const u8 *gray,
 				    unsigned int slot, unsigned int count,

@@ -108,9 +108,46 @@ static void check_page_windows(void)
 	puts("Page windows match the byte reference");
 }
 
+static void check_xrgb_pack(void)
+{
+	u8 row[4 * max_width], gray[max_width];
+	u8 expected[buffer_size], actual[buffer_size];
+
+	for (unsigned int i = 0; i < max_width; i++) {
+		u8 *p = row + 4 * i;
+
+		p[0] = i * 73;
+		p[1] = i * 31;
+		p[2] = i * 11;
+		p[3] = i;
+		if (i < 2) {
+			p[0] = 127 + i;
+			p[1] = p[2] = 128;
+		}
+		gray[i] = (3 * p[2] + 6 * p[1] + p[0]) / 10;
+	}
+	for (unsigned int y = 2; y <= 5; y++) {
+		u8 polarity = y < 4 ? 0 : 255;
+
+		for (unsigned int x = 0; x < max_width; x += 4) {
+			for (unsigned int w = 4; w <= max_width - x; w += 4) {
+				memset(expected, 0xa5, sizeof(expected));
+				memcpy(actual, expected, sizeof(actual));
+				pack_reference(expected, gray, x, y, w, polarity, 0);
+				st7305_pack_xrgb(actual, row, x, y, w, page_size, polarity);
+				if (memcmp(actual, expected, sizeof(actual))) {
+					fprintf(stderr, "XRGB mismatch at %u,%u width %u\n", x, y, w);
+					exit(EXIT_FAILURE);
+				}
+			}
+		}
+	}
+}
+
 int main(void)
 {
 	check_panel(0);
+	check_xrgb_pack();
 	check_page_windows();
 	check_panel(1);
 	puts("ST7305/ST7306 row packing matches the pixel reference");

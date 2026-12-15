@@ -263,6 +263,12 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 				memcpy(&line[x], row + (ptrdiff_t)x * walk.pixel_step,
 				       sizeof(*line));
 		}
+		if (dither_type == DITHER_TYPE_NONE && desc->pack_row == st7305_pack_row &&
+		    !((width | (clip->x1 + desc->left_offset)) & 3)) {
+			st7305_pack_xrgb(dst, gray, clip->x1 + desc->left_offset, y,
+					 width, desc->page_size, polarity);
+			continue;
+		}
 		/* Compact the row in place. Each output byte replaces data already read. */
 		if (dither_type == DITHER_TYPE_NONE) {
 			for (x = 0; x < width; x++) {
