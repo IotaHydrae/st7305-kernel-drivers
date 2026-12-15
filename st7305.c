@@ -33,6 +33,7 @@
 #include <drm/drm_rect.h>
 
 #include "dither.h"
+#include "st7305-rotation.h"
 
 #define DRV_NAME "st7305"
 
@@ -274,14 +275,20 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(fb->dev);
 	struct st7305 *st7305 = dbidev_to_st7305(dbidev);
 	const struct st7305_panel_desc *desc = st7305->desc;
+	const struct drm_display_mode *mode = desc->mode;
 	unsigned int width = drm_rect_width(clip);
 	__le32 *line = st7305->scanline;
 	u8 polarity = desc->set_bit_is_black ? 0xff : 0;
 	u8 *gray = (u8 *)line;
+	struct st7305_fb_walk walk;
 	int *errors[3];
 	const u8 *src;
 	unsigned int x;
 	int y;
+
+	walk = st7305_fb_walk(clip, dbidev->rotation, mode->hdisplay,
+			      mode->vdisplay, fb->pitches[0], sizeof(*line));
+	src = (const u8 *)vaddr + fb->offsets[0] + walk.offset;
 
 	if (dither_type == DITHER_TYPE_ATKINSON) {
 		memset(st7305->dither_errors, 0, 3 * width * sizeof(*errors[0]));
@@ -290,10 +297,16 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 		errors[2] = errors[1] + width;
 	}
 
-	src = vaddr + fb->offsets[0] + clip->y1 * fb->pitches[0] +
-	      clip->x1 * sizeof(*line);
 	for (y = clip->y1; y < clip->y2; y++) {
-		memcpy(line, src, width * sizeof(*line));
+		const u8 *row = src + (y - clip->y1) * walk.row_step;
+
+		if (walk.pixel_step == (ptrdiff_t)sizeof(*line)) {
+			memcpy(line, row, width * sizeof(*line));
+		} else {
+			for (x = 0; x < width; x++)
+				memcpy(&line[x], row + (ptrdiff_t)x * walk.pixel_step,
+				       sizeof(*line));
+		}
 		/* Compact the row in place. Each gray byte replaces data already read. */
 		for (x = 0; x < width; x++) {
 			u32 pixel = le32_to_cpu(line[x]);
@@ -318,8 +331,6 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 		for (x = 0; x < width; x++)
 			desc->draw_pixel(dst, clip->x1 + x, y, desc->left_offset,
 					 desc->page_size, gray[x] ^ polarity);
-
-		src += fb->pitches[0];
 	}
 }
 
@@ -461,6 +472,7 @@ static void st7305_pipe_update(struct drm_simple_display_pipe *pipe,
 	struct st7305 *st7305 = dbidev_to_st7305(dbidev);
 	struct drm_plane_state *state = pipe->plane.state;
 	struct drm_framebuffer *fb = state->fb;
+	const struct drm_display_mode *mode = st7305->desc->mode;
 	u8 dither_type = READ_ONCE(st7305->dither_type);
 	struct drm_rect rect;
 
@@ -476,6 +488,8 @@ static void st7305_pipe_update(struct drm_simple_display_pipe *pipe,
 		return;
 	}
 
+	st7305_rect_to_panel(&rect, dbidev->rotation, mode->hdisplay,
+			     mode->vdisplay);
 	st7305_fb_dirty(fb, &rect, dither_type);
 }
 
@@ -839,14 +853,14 @@ static int st7305_probe(struct spi_device *spi)
 	struct st7305 *st7305;
 	struct mipi_dbi *dbi;
 	struct gpio_desc *dc;
-	u16 width, height;
+	u16 width;
 	u32 rotation = 0;
 	size_t bufsize;
 	int ret;
 	int irq;
 
 	device_property_read_u32(dev, "rotation", &rotation);
-	if (rotation)
+	if (rotation != 0 && rotation != 90 && rotation != 180 && rotation != 270)
 		return dev_err_probe(dev, -EINVAL, "Unsupported rotation: %u\n",
 				     rotation);
 
@@ -875,7 +889,6 @@ static int st7305_probe(struct spi_device *spi)
 
 	mode = st7305->desc->mode;
 	width = mode->hdisplay;
-	height = mode->vdisplay;
 	bufsize = st7305->desc->bufsize;
 	st7305->scanline = devm_kmalloc_array(dev, width, sizeof(*st7305->scanline),
 					      GFP_KERNEL);
@@ -938,7 +951,7 @@ static int st7305_probe(struct spi_device *spi)
 	ret = mipi_dbi_dev_init_with_formats(dbidev, &st7305_pipe_funcs,
 					     st7305_formats,
 					     ARRAY_SIZE(st7305_formats), mode,
-					     0, bufsize);
+					     rotation, bufsize);
 	if (ret)
 		return ret;
 
@@ -956,8 +969,9 @@ static int st7305_probe(struct spi_device *spi)
 	if (ret)
 		dev_err(dev, "Failed to create device attrs\n");
 
-	dev_info(dev, "%ux%u mipi-dbi@%uMHz - ready\n", width, height,
-		 spi->max_speed_hz / 1000000);
+	dev_info(dev, "%ux%u mipi-dbi@%uMHz, rotation %u - ready\n",
+		 dbidev->mode.hdisplay, dbidev->mode.vdisplay,
+		 spi->max_speed_hz / 1000000, rotation);
 
 	return 0;
 }
