@@ -39,6 +39,7 @@
 #include "st7305-rotation.h"
 
 #define DRV_NAME "st7305"
+#define ST7305_BATCH_ROWS 4
 
 /* TE period is 62.5 ms at the slowest HPM rate (16 Hz); allow a few frames. */
 #define ST7305_TE_TIMEOUT_MS 200
@@ -230,9 +231,10 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 	const struct st7305_panel_desc *desc = st7305->desc;
 	const struct drm_display_mode *mode = desc->mode;
 	unsigned int width = drm_rect_width(clip);
+	unsigned int cached = 0;
 	__le32 *line = st7305->scanline;
 	u8 polarity = desc->set_bit_is_black ? 0xff : 0;
-	u8 *gray = (u8 *)line;
+	u8 *gray;
 	struct st7305_fb_walk walk;
 	int *errors[3];
 	const u8 *src;
@@ -256,13 +258,21 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 	for (y = clip->y1; y < clip->y2; y++) {
 		const u8 *row = src + (y - clip->y1) * walk.row_step;
 
-		if (walk.pixel_step == (ptrdiff_t)sizeof(*line)) {
-			memcpy(line, row, width * sizeof(*line));
+		if (cached) {
+			line += width;
+			cached--;
+		} else if (walk.pixel_step == (ptrdiff_t)sizeof(*line)) {
+			/* Batch WC reads only when there is no gap between clipped rows. */
+			line = st7305->scanline;
+			if (walk.row_step == (ptrdiff_t)(width * sizeof(*line)))
+				cached = min_t(unsigned int, ST7305_BATCH_ROWS, clip->y2 - y) - 1;
+			memcpy(line, row, (cached + 1) * width * sizeof(*line));
 		} else {
 			for (x = 0; x < width; x++)
 				memcpy(&line[x], row + (ptrdiff_t)x * walk.pixel_step,
 				       sizeof(*line));
 		}
+		gray = (u8 *)line;
 		if (dither_type == DITHER_TYPE_NONE && desc->pack_row == st7305_pack_row &&
 		    !((width | (clip->x1 + desc->left_offset)) & 3)) {
 			st7305_pack_xrgb(dst, gray, clip->x1 + desc->left_offset, y,
@@ -875,7 +885,8 @@ static int st7305_probe(struct spi_device *spi)
 	bufsize = st7305->desc->bufsize;
 	if (st7305->desc->partial_refresh)
 		st7305->sent_pages = devm_kmalloc(dev, bufsize, GFP_KERNEL);
-	st7305->scanline = devm_kmalloc_array(dev, width, sizeof(*st7305->scanline),
+	st7305->scanline = devm_kmalloc_array(dev, ST7305_BATCH_ROWS * width,
+					      sizeof(*st7305->scanline),
 					      GFP_KERNEL);
 	if (!st7305->scanline)
 		return -ENOMEM;
