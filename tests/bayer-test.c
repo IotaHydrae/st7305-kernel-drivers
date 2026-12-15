@@ -47,10 +47,44 @@ static void check_bayer(u8 type, unsigned int size)
 	}
 }
 
+static void check_xrgb(u8 type)
+{
+	enum { width = 67, x0 = 29 };
+	u8 row[4 * width], gray[width];
+
+	/* Sweep every cutoff, including sums just below the next gray level. */
+	for (unsigned int y = 0; y < 32; y++) {
+		for (unsigned int sum = 0; sum <= 2550; sum++) {
+			unsigned int g = sum / 6 > 255 ? 255 : sum / 6;
+			unsigned int rem = sum - 6 * g;
+			unsigned int r = rem / 3 > 255 ? 255 : rem / 3;
+
+			for (unsigned int i = 0; i < width; i++) {
+				row[4 * i] = rem - 3 * r;
+				row[4 * i + 1] = g;
+				row[4 * i + 2] = r;
+				row[4 * i + 3] = i;
+			}
+			memset(gray, sum / 10, width);
+			dither_gray8_row_to_bw(type, gray, width, x0, y);
+			dither_xrgb8888_row_to_bw(type, row, width, x0, y);
+			if (memcmp(row, gray, width)) {
+				fprintf(stderr, "XRGB mismatch: mode=%u y=%u sum=%u\n",
+					(unsigned int)type, y, sum);
+				exit(EXIT_FAILURE);
+			}
+		}
+	}
+}
+
 int main(void)
 {
 	check_bayer(DITHER_TYPE_BAYER_4X4, 4);
 	check_bayer(DITHER_TYPE_BAYER_16X16, 16);
+	check_xrgb(DITHER_TYPE_BAYER_4X4);
+	check_xrgb(DITHER_TYPE_BAYER_16X16);
+	check_xrgb(DITHER_TYPE_BLUE_NOISE_32X32);
+	puts("XRGB ordered dithering matches grayscale for every weighted sum");
 	puts("Bayer rank, midpoint, endpoint and row phase checks passed");
 	return 0;
 }

@@ -271,23 +271,21 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 				/* floor(luma / 10) >= 128 iff luma >= 1280. */
 				gray[x] = -(3 * r + 6 * g + b >= 1280);
 			}
-		} else {
+		} else if (dither_type == DITHER_TYPE_ATKINSON) {
+			int *old = errors[0];
+
 			for (x = 0; x < width; x++) {
 				u32 pixel = le32_to_cpu(line[x]);
 				u8 r = pixel >> 16, g = pixel >> 8, b = pixel;
 
 				gray[x] = (3 * r + 6 * g + b) / 10;
 			}
-		}
-		if (dither_type == DITHER_TYPE_ATKINSON) {
-			int *old = errors[0];
-
 			dither_atkinson_row(gray, width, errors);
 			errors[0] = errors[1];
 			errors[1] = errors[2];
 			errors[2] = old;
-		} else if (dither_type != DITHER_TYPE_NONE) {
-			dither_gray8_row_to_bw(dither_type, gray, width, clip->x1, y);
+		} else {
+			dither_xrgb8888_row_to_bw(dither_type, gray, width, clip->x1, y);
 		}
 
 		desc->pack_row(dst, gray, clip->x1 + desc->left_offset, y, width,

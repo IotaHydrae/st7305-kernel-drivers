@@ -157,34 +157,50 @@ static const u8 blue_noise32x32[32][32] = {
 	  0x81, 0xF0, 0x15, 0x57, 0x3C, 0x18, 0xB5, 0x60, 0x28, 0x73 },
 };
 
+static const u8 *dither_threshold_row(u8 type, unsigned int y, unsigned int *mask)
+{
+	switch (type) {
+	case DITHER_TYPE_BAYER_4X4:
+		*mask = 3;
+		return bayer4x4[y & 3];
+	case DITHER_TYPE_BAYER_16X16:
+		*mask = 15;
+		return bayer16x16[y & 15];
+	case DITHER_TYPE_BLUE_NOISE_32X32:
+		*mask = 31;
+		return blue_noise32x32[y & 31];
+	default:
+		return 0;
+	}
+}
+
 static void dither_gray8_row(u8 type, const u8 *src, u8 *dst,
 			     unsigned int width, unsigned int x, unsigned int y)
 {
-	const u8 *thresholds;
-	unsigned int mask;
-	unsigned int i;
+	unsigned int mask, i;
+	const u8 *thresholds = dither_threshold_row(type, y, &mask);
 
-	switch (type) {
-	case DITHER_TYPE_BAYER_4X4:
-		mask = 3;
-		thresholds = bayer4x4[y & mask];
-		break;
-	case DITHER_TYPE_BAYER_16X16:
-		mask = 15;
-		thresholds = bayer16x16[y & mask];
-		break;
-	case DITHER_TYPE_BLUE_NOISE_32X32:
-		mask = 31;
-		thresholds = blue_noise32x32[y & mask];
-		break;
-	default:
+	if (!thresholds)
 		return;
-	}
+	for (i = 0; i < width; i++)
+		dst[i] = src[i] > thresholds[(x + i) & mask] ? 255 : 0;
+}
 
+void dither_xrgb8888_row_to_bw(u8 type, u8 *row, unsigned int width,
+			       unsigned int x, unsigned int y)
+{
+	unsigned int mask, i;
+	const u8 *thresholds = dither_threshold_row(type, y, &mask);
+
+	if (!thresholds)
+		return;
 	for (i = 0; i < width; i++) {
-		u8 threshold = thresholds[(x + i) & mask];
+		const u8 *p = row + 4 * i;
+		unsigned int sum = 3 * p[2] + 6 * p[1] + p[0];
+		unsigned int threshold = thresholds[(x + i) & mask];
 
-		dst[i] = src[i] > threshold ? 255 : 0;
+		/* floor(sum / 10) > t iff sum >= 10 * (t + 1). */
+		row[i] = -(sum >= 10 * (threshold + 1));
 	}
 }
 
