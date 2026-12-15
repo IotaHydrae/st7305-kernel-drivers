@@ -8,38 +8,49 @@
 enum { page_size = 75, buffer_size = 3 * page_size, max_width = 300 };
 
 static void pack_reference(u8 *dst, const u8 *gray, unsigned int x,
-			   unsigned int y, unsigned int width, u8 polarity)
+			   unsigned int y, unsigned int width, u8 polarity,
+			   int st7306)
 {
 	for (unsigned int i = 0; i < width; i++) {
 		unsigned int col = x + i;
-		unsigned int byte = (y >> 1) * page_size + (col >> 2);
-		u8 mask = 1U << (7 - 2 * (col & 3) - (y & 1));
-		u8 set = ((gray[i] ^ polarity) >> 7) * mask;
+		unsigned int byte = (y >> 1) * page_size;
+		u8 mask;
 
-		dst[byte] = (dst[byte] & ~mask) | set;
+		if (st7306) {
+			byte += col / 2;
+			mask = (0xa0 >> (4 * (col % 2))) >> (y % 2);
+		} else {
+			byte += col / 4;
+			mask = 1U << (7 - 2 * (col & 3) - (y & 1));
+		}
+		dst[byte] = (dst[byte] & ~mask) | (((gray[i] ^ polarity) >> 7) * mask);
 	}
 }
 
 static void check_row(unsigned int x, unsigned int y, unsigned int width,
-		      u8 polarity, const u8 *gray)
+		      u8 polarity, const u8 *gray, int st7306)
 {
 	u8 actual[buffer_size], expected[buffer_size];
 
 	for (unsigned int i = 0; i < sizeof(actual); i++)
 		actual[i] = (u8)(0xa5 + 37 * i);
 	memcpy(expected, actual, sizeof(actual));
-	pack_reference(expected, gray, x, y, width, polarity);
-	st7305_pack_row(actual, gray, x, y, width, page_size, polarity);
+	pack_reference(expected, gray, x, y, width, polarity, st7306);
+	if (st7306)
+		st7306_pack_row(actual, gray, x, y, width, page_size, polarity);
+	else
+		st7305_pack_row(actual, gray, x, y, width, page_size, polarity);
 	if (memcmp(actual, expected, sizeof(actual))) {
-		fprintf(stderr, "Row mismatch: x=%u y=%u width=%u polarity=%u\n",
-			x, y, width, (unsigned int)polarity);
+		fprintf(stderr, "Row mismatch: x=%u y=%u width=%u polarity=%u st7306=%d\n",
+			x, y, width, (unsigned int)polarity, st7306);
 		exit(EXIT_FAILURE);
 	}
 }
 
-int main(void)
+static void check_panel(int st7306)
 {
 	u8 gray[max_width];
+	unsigned int row_width = st7306 ? page_size * 2 : max_width;
 
 	for (unsigned int y = 2; y <= 5; y++) {
 		u8 polarity = y < 4 ? 0 : 255;
@@ -50,16 +61,21 @@ int main(void)
 				gray[i] = (pattern & (1U << i)) ? 128 : 127;
 			for (unsigned int x = 8; x < 12; x++)
 				for (unsigned int width = 0; width <= 8; width++)
-					check_row(x, y, width, polarity, gray);
+					check_row(x, y, width, polarity, gray, st7306);
 		}
 
 		/* Cover full rows and spans ending at the last byte of a page. */
-		for (unsigned int i = 0; i < max_width; i++)
+		for (unsigned int i = 0; i < row_width; i++)
 			gray[i] = (u8)(i * 71 + 43);
-		for (unsigned int x = 0; x < max_width; x++)
-			check_row(x, y, max_width - x, polarity, gray);
+		for (unsigned int x = 0; x < row_width; x++)
+			check_row(x, y, row_width - x, polarity, gray, st7306);
 	}
+}
 
-	puts("ST7305 row packing matches the pixel reference");
+int main(void)
+{
+	check_panel(0);
+	check_panel(1);
+	puts("ST7305/ST7306 row packing matches the pixel reference");
 	return 0;
 }

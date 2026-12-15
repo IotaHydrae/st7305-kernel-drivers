@@ -59,4 +59,39 @@ static inline void st7305_pack_row(u8 *dst, const u8 *gray,
 		st7305_pack_edge(dst, gray, 0, width, parity, polarity);
 }
 
+static inline void st7306_pack_row(u8 *dst, const u8 *gray,
+				   unsigned int x, unsigned int y,
+				   unsigned int width, u8 page_size, u8 polarity)
+{
+	unsigned int parity = y & 1;
+	u8 mask = 0xaa >> parity;
+	u8 invert = polarity & 0x80 ? mask : 0;
+
+	if (!width)
+		return;
+
+	/* Each of two pixels uses a duplicated bit within the row mask. */
+	dst += (y >> 1) * page_size + (x >> 1);
+	if (x & 1) {
+		u8 edge = mask & 0x0f;
+
+		*dst = (*dst & ~edge) | (-((*gray++ ^ polarity) >> 7) & edge);
+		dst++;
+		width--;
+	}
+	while (width >= 2) {
+		u8 bits = ((gray[0] & 0x80) | ((gray[1] & 0x80) >> 4)) >> parity;
+
+		*dst = (*dst & ~mask) | ((bits | (bits >> 2)) ^ invert);
+		dst++;
+		gray += 2;
+		width -= 2;
+	}
+	if (width) {
+		u8 edge = mask & 0xf0;
+
+		*dst = (*dst & ~edge) | (-((*gray ^ polarity) >> 7) & edge);
+	}
+}
+
 #endif

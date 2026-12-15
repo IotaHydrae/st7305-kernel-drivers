@@ -18,8 +18,9 @@ void dither_gray8_to_bw(u8 type, const u8 *src, u8 *dst, int width, int height);
 void dither_gray8_row_to_bw(u8 type, u8 *gray, unsigned int width,
 			    unsigned int x, unsigned int y);
 /*
- * errors holds the current and next two rows, initially zero. After each
- * row, rotate the pointers left and clear the new last row.
+ * Each error row has a writable guard entry at index -1. Start with zero
+ * errors, then rotate the three pointers left after each row. The old
+ * current row becomes the new last row and is overwritten, not cleared.
  */
 void dither_atkinson_row(u8 *gray, unsigned int width, int *errors[3]);
 

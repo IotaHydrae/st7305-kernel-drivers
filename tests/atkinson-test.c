@@ -39,7 +39,7 @@ static void check(int width, int height, int pattern)
 {
 	size_t size = (size_t)width * height;
 	u8 *src = malloc(size), *expected = malloc(size), *actual = malloc(size);
-	int *storage = calloc((size_t)width * 3, sizeof(*storage));
+	int *storage = calloc((size_t)(width + 1) * 3, sizeof(*storage));
 	int *errors[3];
 	uint32_t random = 0x456789ab;
 
@@ -47,9 +47,9 @@ static void check(int width, int height, int pattern)
 		perror("allocation");
 		exit(EXIT_FAILURE);
 	}
-	errors[0] = storage;
-	errors[1] = storage + width;
-	errors[2] = storage + width * 2;
+	errors[0] = storage + 1;
+	errors[1] = errors[0] + width + 1;
+	errors[2] = errors[1] + width + 1;
 	for (size_t i = 0; i < size; i++) {
 		random = random * 1664525u + 1013904223u;
 		src[i] = pattern == 0 ? 0 : pattern == 1 ? 255 : random >> 24;
@@ -63,7 +63,6 @@ static void check(int width, int height, int pattern)
 		errors[0] = errors[1];
 		errors[1] = errors[2];
 		errors[2] = old;
-		memset(old, 0, (size_t)width * sizeof(*old));
 	}
 	if (memcmp(expected, actual, size)) {
 		fprintf(stderr, "Mismatch for %dx%d pattern %d\n", width, height, pattern);

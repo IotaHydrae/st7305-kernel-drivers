@@ -220,37 +220,6 @@ static void st7305_pipe_disable(struct drm_simple_display_pipe *pipe)
 	mipi_dbi_command(dbi, MIPI_DCS_SET_DISPLAY_OFF);
 }
 
-static inline void st7306_draw_pixel(u8 *dst, uint x, uint y, u8 left_offset,
-				     u8 page_size, u8 gray)
-{
-	uint new_x = x + left_offset;
-
-	uint real_x = new_x >> 1;
-	uint real_y = y >> 1;
-	uint byte_idx = real_y * page_size + real_x;
-
-	uint y_bit = y & 1;
-	uint x_bit = new_x & 1;
-
-	uint base_bit = (x_bit << 2) + y_bit;
-	u8 mask = BIT(7 - base_bit) | BIT(5 - base_bit);
-
-	u8 val = dst[byte_idx];
-	u8 on = -(gray >> 7); // (gray>>7)=0|1 -> 0x00|0xFF
-
-	dst[byte_idx] = (val & ~mask) | (on & mask);
-}
-
-static void st7306_pack_row(u8 *dst, const u8 *gray, unsigned int x,
-			    unsigned int y, unsigned int width, u8 page_size,
-			    u8 polarity)
-{
-	unsigned int i;
-
-	for (i = 0; i < width; i++)
-		st7306_draw_pixel(dst, x + i, y, 0, page_size, gray[i] ^ polarity);
-}
-
 static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 				    struct drm_framebuffer *fb,
 				    const struct drm_rect *clip, u8 dither_type)
@@ -274,10 +243,13 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 	src = (const u8 *)vaddr + fb->offsets[0] + walk.offset;
 
 	if (dither_type == DITHER_TYPE_ATKINSON) {
-		memset(st7305->dither_errors, 0, 3 * width * sizeof(*errors[0]));
-		errors[0] = st7305->dither_errors;
-		errors[1] = errors[0] + width;
-		errors[2] = errors[1] + width;
+		unsigned int stride = width + 1;
+
+		memset(st7305->dither_errors, 0, 2 * stride * sizeof(*errors[0]));
+		errors[0] = st7305->dither_errors + 1;
+		errors[1] = errors[0] + stride;
+		errors[2] = errors[1] + stride;
+		errors[2][-1] = 0;
 	}
 
 	for (y = clip->y1; y < clip->y2; y++) {
@@ -290,14 +262,22 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 				memcpy(&line[x], row + (ptrdiff_t)x * walk.pixel_step,
 				       sizeof(*line));
 		}
-		/* Compact the row in place. Each gray byte replaces data already read. */
-		for (x = 0; x < width; x++) {
-			u32 pixel = le32_to_cpu(line[x]);
-			u8 r = pixel >> 16;
-			u8 g = pixel >> 8;
-			u8 b = pixel;
+		/* Compact the row in place. Each output byte replaces data already read. */
+		if (dither_type == DITHER_TYPE_NONE) {
+			for (x = 0; x < width; x++) {
+				u32 pixel = le32_to_cpu(line[x]);
+				u8 r = pixel >> 16, g = pixel >> 8, b = pixel;
 
-			gray[x] = (3 * r + 6 * g + b) / 10;
+				/* floor(luma / 10) >= 128 iff luma >= 1280. */
+				gray[x] = -(3 * r + 6 * g + b >= 1280);
+			}
+		} else {
+			for (x = 0; x < width; x++) {
+				u32 pixel = le32_to_cpu(line[x]);
+				u8 r = pixel >> 16, g = pixel >> 8, b = pixel;
+
+				gray[x] = (3 * r + 6 * g + b) / 10;
+			}
 		}
 		if (dither_type == DITHER_TYPE_ATKINSON) {
 			int *old = errors[0];
@@ -306,7 +286,6 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 			errors[0] = errors[1];
 			errors[1] = errors[2];
 			errors[2] = old;
-			memset(errors[2], 0, width * sizeof(*errors[2]));
 		} else if (dither_type != DITHER_TYPE_NONE) {
 			dither_gray8_row_to_bw(dither_type, gray, width, clip->x1, y);
 		}
@@ -879,7 +858,7 @@ static int st7305_probe(struct spi_device *spi)
 					      GFP_KERNEL);
 	if (!st7305->scanline)
 		return -ENOMEM;
-	st7305->dither_errors = devm_kmalloc_array(dev, 3 * width,
+	st7305->dither_errors = devm_kmalloc_array(dev, 3 * (width + 1),
 						   sizeof(*st7305->dither_errors), GFP_KERNEL);
 	if (!st7305->dither_errors)
 		return -ENOMEM;

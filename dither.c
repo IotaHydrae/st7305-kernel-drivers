@@ -17,7 +17,7 @@ static const u8 bayer4x4[4][4] = {
 	{ 0xF7, 0x77, 0xD7, 0x57 },
 };
 
-/* Unscaled Bayer ranks, 0 through 255. */
+/* Unscaled Bayer ranks, with 255 capped at 254 to preserve white. */
 static const u8 bayer16x16[16][16] = {
 	{ 0x00, 0x80, 0x20, 0xA0, 0x08, 0x88, 0x28, 0xA8, 0x02, 0x82, 0x22,
 	  0xA2, 0x0A, 0x8A, 0x2A, 0xAA },
@@ -49,7 +49,7 @@ static const u8 bayer16x16[16][16] = {
 	  0x6D, 0xC5, 0x45, 0xE5, 0x65 },
 	{ 0x3F, 0xBF, 0x1F, 0x9F, 0x37, 0xB7, 0x17, 0x97, 0x3D, 0xBD, 0x1D,
 	  0x9D, 0x35, 0xB5, 0x15, 0x95 },
-	{ 0xFF, 0x7F, 0xDF, 0x5F, 0xF7, 0x77, 0xD7, 0x57, 0xFD, 0x7D, 0xDD,
+	{ 0xFE, 0x7F, 0xDF, 0x5F, 0xF7, 0x77, 0xD7, 0x57, 0xFD, 0x7D, 0xDD,
 	  0x5D, 0xF5, 0x75, 0xD5, 0x55 }
 };
 
@@ -184,9 +184,6 @@ static void dither_gray8_row(u8 type, const u8 *src, u8 *dst,
 	for (i = 0; i < width; i++) {
 		u8 threshold = thresholds[(x + i) & mask];
 
-		/* Cap the cutoff so even the highest rank admits pure white. */
-		if (threshold == 255)
-			threshold = 254;
 		dst[i] = src[i] > threshold ? 255 : 0;
 	}
 }
@@ -234,23 +231,22 @@ void dither_gray8_row_to_bw(u8 type, u8 *gray, unsigned int width,
 
 void dither_atkinson_row(u8 *gray, unsigned int width, int *errors[3])
 {
+	int *cur = errors[0], *next = errors[1], *last = errors[2];
+	int prev = 0, prev2 = 0;
 	unsigned int x;
 
+	/* Delay the next-row write by one pixel to gather all three taps. */
 	for (x = 0; x < width; x++) {
-		int value = gray[x] + errors[0][x];
+		int value = gray[x] + cur[x] + prev + prev2;
 		int pixel = value >= 128 ? 255 : 0;
 		int error = (value - pixel) / 8;
 
 		gray[x] = pixel;
-		if (width - x > 1)
-			errors[0][x + 1] += error;
-		if (width - x > 2)
-			errors[0][x + 2] += error;
-		if (x > 0)
-			errors[1][x - 1] += error;
-		errors[1][x] += error;
-		if (width - x > 1)
-			errors[1][x + 1] += error;
-		errors[2][x] += error;
+		next[(int)x - 1] += prev2 + prev + error;
+		last[x] = error;
+		prev2 = prev;
+		prev = error;
 	}
+	if (width)
+		next[width - 1] += prev2 + prev;
 }
