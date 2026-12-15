@@ -39,7 +39,7 @@
 #include "st7305-rotation.h"
 
 #define DRV_NAME "st7305"
-#define ST7305_BATCH_ROWS 4
+#define ST7305_BATCH_ROWS 2
 
 /* TE period is 62.5 ms at the slowest HPM rate (16 Hz); allow a few frames. */
 #define ST7305_TE_TIMEOUT_MS 200
