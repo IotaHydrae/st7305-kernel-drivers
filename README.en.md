@@ -158,8 +158,10 @@ adb shell 'insmod /tmp/st7305_tinydrm.ko'
 
 Set `config/dither_type` on the panel's SPI device to `0` (off, default),
 `1` (Bayer 4×4), `2` (Bayer 16×16), `3` (32×32 blue noise), or `4` (Atkinson).
-Changing the mode takes effect on the next refresh, which redraws the full
-screen. Atkinson recomputes and sends the full screen on every update to keep
+Writing the setting requests a DRM redraw of the current framebuffer. If none
+is bound, the setting takes effect on the next refresh. A failed DRM commit
+returns an error but retains the setting for the next refresh.
+Atkinson recomputes and sends the full screen on every update to keep
 error diffusion consistent. Other modes can still use partial W420 updates.
 
 ```sh

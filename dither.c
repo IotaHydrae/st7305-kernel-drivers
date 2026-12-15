@@ -9,6 +9,7 @@
 
 #include "dither.h"
 
+/* Midpoint cutoffs: floor((2 * rank + 1) * 255 / 32). */
 static const u8 bayer4x4[4][4] = {
 	{ 0x07, 0x87, 0x27, 0xA7 },
 	{ 0xC7, 0x47, 0xE7, 0x67 },
@@ -16,6 +17,7 @@ static const u8 bayer4x4[4][4] = {
 	{ 0xF7, 0x77, 0xD7, 0x57 },
 };
 
+/* Unscaled Bayer ranks, 0 through 255. */
 static const u8 bayer16x16[16][16] = {
 	{ 0x00, 0x80, 0x20, 0xA0, 0x08, 0x88, 0x28, 0xA8, 0x02, 0x82, 0x22,
 	  0xA2, 0x0A, 0x8A, 0x2A, 0xAA },
@@ -180,11 +182,12 @@ static void dither_gray8_row(u8 type, const u8 *src, u8 *dst,
 	}
 
 	for (i = 0; i < width; i++) {
-		u8 gray = src[i];
+		u8 threshold = thresholds[(x + i) & mask];
 
-		/* Pure white must pass even the highest Bayer threshold. */
-		dst[i] = gray == 0xff || gray > thresholds[(x + i) & mask] ?
-			 0xff : 0x00;
+		/* Cap the cutoff so even the highest rank admits pure white. */
+		if (threshold == 255)
+			threshold = 254;
+		dst[i] = src[i] > threshold ? 255 : 0;
 	}
 }
 

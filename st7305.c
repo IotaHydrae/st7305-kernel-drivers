@@ -26,10 +26,12 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_fb_cma_helper.h>
 #include <drm/drm_fb_helper.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_cma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_mipi_dbi.h>
+#include <drm/drm_modeset_lock.h>
 #include <drm/drm_rect.h>
 
 #include "dither.h"
@@ -521,6 +523,8 @@ static ssize_t dither_type_store(struct device *dev,
 				 size_t count)
 {
 	struct st7305 *st7305 = dev_get_drvdata(dev);
+	struct drm_plane *plane = &st7305->dbidev->pipe.plane;
+	struct drm_framebuffer *fb;
 	unsigned long val;
 	int ret;
 
@@ -531,10 +535,23 @@ static ssize_t dither_type_store(struct device *dev,
 	if (val >= DITHER_TYPE_MAX)
 		return -EINVAL;
 
-	WRITE_ONCE(st7305->dither_type, val);
+	ret = drm_modeset_lock_single_interruptible(&plane->mutex);
+	if (ret)
+		return ret;
 
-	dev_info(dev, "set dither type to <%s>\n",
-		 dither_get_name(val));
+	WRITE_ONCE(st7305->dither_type, val);
+	fb = plane->state->fb;
+	if (fb)
+		drm_framebuffer_get(fb);
+	drm_modeset_unlock(&plane->mutex);
+
+	if (fb) {
+		/* The DRM commit takes the plane lock again. */
+		ret = drm_atomic_helper_dirtyfb(fb, NULL, 0, 0, NULL, 0);
+		drm_framebuffer_put(fb);
+		if (ret)
+			return ret;
+	}
 
 	return count;
 }

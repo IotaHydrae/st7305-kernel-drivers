@@ -9,9 +9,10 @@ DRM_CFLAGS ?= $(shell pkg-config --cflags libdrm)
 all: $(BUILD_DIR)/text-card $(BUILD_DIR)/stripes $(BUILD_DIR)/dirtyfb
 
 .PHONY: check
-check: $(BUILD_DIR)/atkinson-test $(BUILD_DIR)/rotation-test
+check: $(BUILD_DIR)/atkinson-test $(BUILD_DIR)/rotation-test $(BUILD_DIR)/bayer-test
 	$(BUILD_DIR)/atkinson-test
 	$(BUILD_DIR)/rotation-test
+	$(BUILD_DIR)/bayer-test
 
 $(BUILD_DIR):
 	mkdir -p $@
@@ -31,5 +32,8 @@ $(BUILD_DIR)/atkinson-test: atkinson-test.c ../dither.c ../dither.h | $(BUILD_DI
 $(BUILD_DIR)/rotation-test: rotation-test.c ../st7305-rotation.h include/drm/drm_rect.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -std=c11 -Iinclude -I.. $< -o $@
 
+$(BUILD_DIR)/bayer-test: bayer-test.c ../dither.c ../dither.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -std=c11 -Iinclude -I.. bayer-test.c ../dither.c -o $@
+
 clean:
-	rm -f $(BUILD_DIR)/text-card $(BUILD_DIR)/stripes $(BUILD_DIR)/dirtyfb $(BUILD_DIR)/atkinson-test $(BUILD_DIR)/rotation-test
+	rm -f $(BUILD_DIR)/text-card $(BUILD_DIR)/stripes $(BUILD_DIR)/dirtyfb $(BUILD_DIR)/atkinson-test $(BUILD_DIR)/rotation-test $(BUILD_DIR)/bayer-test
