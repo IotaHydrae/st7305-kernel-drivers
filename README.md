@@ -267,6 +267,10 @@ cd /tmp
 ./lvglsim
 ```
 
+## 可选：通过 SPI ID 注册面板
+
+不使用面板设备树节点时，可参考 [Pico Mini 板级 SPI 示例](examples/README.md)。
+
 ## Some useful tricks for debugging
 
 Automatically mount debugfs on startup

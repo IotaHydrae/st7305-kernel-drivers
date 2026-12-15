@@ -168,6 +168,10 @@ error diffusion consistent. Other modes can still use partial W420 updates.
 echo 3 > /sys/class/spi_master/spi0/spi0.0/config/dither_type
 ```
 
+## Optional: Register a panel by SPI ID
+
+See the [Pico Mini board example](examples/README.md) for registration without a panel Device Tree node.
+
 ## References
 
 1. [kernel 5.10.160 source](https://elixir.bootlin.com/linux/v5.10.160/source)

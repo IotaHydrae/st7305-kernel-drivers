@@ -850,13 +850,13 @@ static const struct of_device_id st7305_of_match[] = {
 MODULE_DEVICE_TABLE(of, st7305_of_match);
 
 static const struct spi_device_id st7305_id[] = {
-	{ "st7305" },
-	{ "ydp154h008-v3" },
-	{ "ydp213h001-v3" },
-	{ "ydp290h001-v3" },
-	{ "ydp420h001-v3" },
-	{ "w290hc019mono-12z" },
-	{ "w420hc018mono-12z" },
+	{ "st7305", (kernel_ulong_t)&ydp290h001_v3_desc },
+	{ "ydp154h008-v3", (kernel_ulong_t)&ydp154h008_v3_desc },
+	{ "ydp213h001-v3", (kernel_ulong_t)&ydp213h001_v3_desc },
+	{ "ydp290h001-v3", (kernel_ulong_t)&ydp290h001_v3_desc },
+	{ "ydp420h001-v3", (kernel_ulong_t)&ydp420h001_v3_desc },
+	{ "w290hc019mono-12z", (kernel_ulong_t)&ydp290h001_v3_desc },
+	{ "w420hc018mono-12z", (kernel_ulong_t)&w420hc018mono_12z_desc },
 	{},
 };
 MODULE_DEVICE_TABLE(spi, st7305_id);
@@ -898,8 +898,14 @@ static int st7305_probe(struct spi_device *spi)
 	st7305->drm = drm;
 	st7305->dbi = dbi;
 	st7305->desc = device_get_match_data(dev);
+	if (!st7305->desc) {
+		const struct spi_device_id *id = spi_get_device_id(spi);
+
+		if (id)
+			st7305->desc = (const struct st7305_panel_desc *)id->driver_data;
+	}
 	if (!st7305->desc)
-		return -ENODEV;
+		return dev_err_probe(dev, -ENODEV, "No matching panel descriptor\n");
 
 	st7305->dither_type = DITHER_TYPE_NONE;
 	// st7305->dither_type = DITHER_TYPE_BAYER_16X16;
