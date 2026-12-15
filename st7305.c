@@ -35,6 +35,7 @@
 #include <drm/drm_rect.h>
 
 #include "dither.h"
+#include "st7305-pack.h"
 #include "st7305-rotation.h"
 
 #define DRV_NAME "st7305"
@@ -87,8 +88,9 @@ struct st7305_panel_desc {
 
 	void (*init)(struct st7305 *st7305);
 	void (*post_init)(struct st7305 *st7305);
-	void (*draw_pixel)(u8 *dst, uint x, uint y, u8 left_offset,
-			   u8 page_size, u8 gray);
+	void (*pack_row)(u8 *dst, const u8 *gray, unsigned int x,
+			 unsigned int y, unsigned int width, u8 page_size,
+			 u8 polarity);
 };
 
 static inline struct st7305 *dbi_to_st7305(struct mipi_dbi *dbi)
@@ -218,18 +220,6 @@ static void st7305_pipe_disable(struct drm_simple_display_pipe *pipe)
 	mipi_dbi_command(dbi, MIPI_DCS_SET_DISPLAY_OFF);
 }
 
-static inline void st7305_draw_pixel(u8 *dst, uint x, uint y, u8 left_offset,
-				     u8 page_size, u8 gray)
-{
-	uint new_x = x + left_offset;
-	u32 byte_idx = ((y >> 1) * page_size) + (new_x >> 2);
-	u32 bit_idx = ((new_x & 3) << 1) | (y & 1);
-	u8 mask = BIT(7 - bit_idx);
-	u8 set = (gray >> 7) * mask;
-
-	dst[byte_idx] = (dst[byte_idx] & ~mask) | set;
-}
-
 static inline void st7306_draw_pixel(u8 *dst, uint x, uint y, u8 left_offset,
 				     u8 page_size, u8 gray)
 {
@@ -249,6 +239,16 @@ static inline void st7306_draw_pixel(u8 *dst, uint x, uint y, u8 left_offset,
 	u8 on = -(gray >> 7); // (gray>>7)=0|1 -> 0x00|0xFF
 
 	dst[byte_idx] = (val & ~mask) | (on & mask);
+}
+
+static void st7306_pack_row(u8 *dst, const u8 *gray, unsigned int x,
+			    unsigned int y, unsigned int width, u8 page_size,
+			    u8 polarity)
+{
+	unsigned int i;
+
+	for (i = 0; i < width; i++)
+		st7306_draw_pixel(dst, x + i, y, 0, page_size, gray[i] ^ polarity);
 }
 
 static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
@@ -311,9 +311,8 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 			dither_gray8_row_to_bw(dither_type, gray, width, clip->x1, y);
 		}
 
-		for (x = 0; x < width; x++)
-			desc->draw_pixel(dst, clip->x1 + x, y, desc->left_offset,
-					 desc->page_size, gray[x] ^ polarity);
+		desc->pack_row(dst, gray, clip->x1 + desc->left_offset, y, width,
+			       desc->page_size, polarity);
 	}
 }
 
@@ -581,7 +580,7 @@ static const struct st7305_panel_desc ydp154h008_v3_desc = {
 	.bufsize = 51 * 100,
 
 	.post_init = ydp154h008_v3_post_init,
-	.draw_pixel = st7305_draw_pixel,
+	.pack_row = st7305_pack_row,
 };
 
 static void ydp213h001_v3_post_init(struct st7305 *st7305)
@@ -614,7 +613,7 @@ static const struct st7305_panel_desc ydp213h001_v3_desc = {
 	.bufsize = 33 * 125,
 
 	.post_init = ydp213h001_v3_post_init,
-	.draw_pixel = st7305_draw_pixel,
+	.pack_row = st7305_pack_row,
 };
 
 static void ydp290h001_v3_post_init(struct st7305 *st7305)
@@ -648,7 +647,7 @@ static const struct st7305_panel_desc ydp290h001_v3_desc = {
 	.bufsize = 42 * 192,
 
 	.post_init = ydp290h001_v3_post_init,
-	.draw_pixel = st7305_draw_pixel,
+	.pack_row = st7305_pack_row,
 };
 
 static void w420hc018mono_12z_init(struct st7305 *st7305)
@@ -733,7 +732,7 @@ static const struct st7305_panel_desc w420hc018mono_12z_desc = {
 	.partial_refresh = true,
 
 	.init = w420hc018mono_12z_init,
-	.draw_pixel = st7305_draw_pixel,
+	.pack_row = st7305_pack_row,
 };
 
 static void ydp420h001_v3_post_init(struct st7305 *st7305)
@@ -777,7 +776,7 @@ static const struct st7305_panel_desc ydp420h001_v3_desc = {
 	 * display RAM layout differs slightly from the ST7305, the two are
 	 * otherwise largely compatible.
 	 */
-	.draw_pixel = st7306_draw_pixel,
+	.pack_row = st7306_pack_row,
 };
 
 DEFINE_DRM_GEM_CMA_FOPS(st7305_fops);

@@ -1,0 +1,62 @@
+/* SPDX-License-Identifier: GPL-2.0+ */
+#ifndef ST7305_PACK_H
+#define ST7305_PACK_H
+
+#include <linux/types.h>
+
+/* Update only the requested columns of one row in a shared page byte. */
+static inline void st7305_pack_edge(u8 *dst, const u8 *gray,
+				    unsigned int slot, unsigned int count,
+				    unsigned int parity, u8 polarity)
+{
+	u8 mask = 0, bits = 0;
+	unsigned int shift = 7 - 2 * slot - parity;
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		mask |= 1U << (shift - 2 * i);
+		bits |= (gray[i] >> 7) << (shift - 2 * i);
+	}
+	*dst = (*dst & ~mask) | (bits ^ (polarity & mask));
+}
+
+static inline void st7305_pack_row(u8 *dst, const u8 *gray,
+				   unsigned int x, unsigned int y,
+				   unsigned int width, u8 page_size, u8 polarity)
+{
+	unsigned int parity = y & 1;
+	unsigned int slot = x & 3;
+	u8 mask = 0xaa >> parity;
+	u8 invert = polarity & mask;
+
+	if (!width)
+		return;
+
+	/* Two rows share each byte; even rows occupy bits 7, 5, 3, 1. */
+	dst += (y >> 1) * page_size + (x >> 2);
+	if (slot) {
+		unsigned int count = 4 - slot;
+
+		if (count > width)
+			count = width;
+		st7305_pack_edge(dst, gray, slot, count, parity, polarity);
+		dst++;
+		gray += count;
+		width -= count;
+	}
+
+	while (width >= 4) {
+		u8 bits = (gray[0] & 0x80) | ((gray[1] & 0x80) >> 2) |
+			  ((gray[2] & 0x80) >> 4) | ((gray[3] & 0x80) >> 6);
+
+		*dst = (*dst & ~mask) | ((bits >> parity) ^ invert);
+		dst++;
+		gray += 4;
+		width -= 4;
+	}
+
+	if (width)
+		st7305_pack_edge(dst, gray, 0, width, parity, polarity);
+}
+
+#endif
