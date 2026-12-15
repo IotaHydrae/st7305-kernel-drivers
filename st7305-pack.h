@@ -3,6 +3,28 @@
 #define ST7305_PACK_H
 
 #include <linux/types.h>
+#include <linux/string.h>
+
+/* Trim only the ends: one contiguous page window per transfer. */
+static inline void st7305_trim_pages(const u8 *pixels, const u8 *sent,
+				     unsigned int size, unsigned int *first,
+				     unsigned int *end)
+{
+	while (*first < *end) {
+		unsigned int off = *first * size;
+
+		if (memcmp(pixels + off, sent + off, size))
+			break;
+		(*first)++;
+	}
+	while (*end > *first + 1) {
+		unsigned int off = (*end - 1) * size;
+
+		if (memcmp(pixels + off, sent + off, size))
+			break;
+		(*end)--;
+	}
+}
 
 /* Update only the requested columns of one row in a shared page byte. */
 static inline void st7305_pack_edge(u8 *dst, const u8 *gray,

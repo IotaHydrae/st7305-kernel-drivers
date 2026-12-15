@@ -72,9 +72,46 @@ static void check_panel(int st7306)
 	}
 }
 
+static void check_page_windows(void)
+{
+	enum { pages = 8 };
+	u8 sent[pages * page_size] = { 0 }, pixels[sizeof(sent)];
+
+	/* All change patterns and subwindows, including empty damage. */
+	for (unsigned int bits = 0; bits < (1U << pages); bits++) {
+		memset(pixels, 0, sizeof(pixels));
+		for (unsigned int p = 0; p < pages; p++)
+			if (bits & (1U << p))
+				pixels[p * page_size + (p % 2 ? page_size - 1 : 0)] = 1;
+
+		for (unsigned int lo = 0; lo <= pages; lo++) {
+			for (unsigned int hi = lo; hi <= pages; hi++) {
+				unsigned int first = lo, end = hi;
+				unsigned int left = hi, right = hi;
+
+				for (unsigned int i = lo * page_size; i < hi * page_size; i++) {
+					if (pixels[i] == sent[i])
+						continue;
+					if (left == hi)
+						left = i / page_size;
+					right = i / page_size + 1;
+				}
+				st7305_trim_pages(pixels, sent, page_size, &first, &end);
+				if (first != left || end != right) {
+					fprintf(stderr, "Page mismatch: bits=%x [%u,%u)\n",
+						bits, lo, hi);
+					exit(EXIT_FAILURE);
+				}
+			}
+		}
+	}
+	puts("Page windows match the byte reference");
+}
+
 int main(void)
 {
 	check_panel(0);
+	check_page_windows();
 	check_panel(1);
 	puts("ST7305/ST7306 row packing matches the pixel reference");
 	return 0;

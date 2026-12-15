@@ -67,6 +67,7 @@ struct st7305 {
 	bool needs_full_refresh;
 	__le32 *scanline;
 	int *dither_errors;
+	u8 *sent_pages;
 
 	const struct st7305_panel_desc *desc;
 };
@@ -374,6 +375,15 @@ static void st7305_fb_dirty(struct drm_framebuffer *fb, struct drm_rect *rect,
 		unsigned int first_page = rect->y1 / 2;
 		unsigned int end_page = DIV_ROUND_UP(rect->y2, 2);
 
+		/* A successful full transfer seeds the optional page cache. */
+		if (st7305->sent_pages && !st7305->needs_full_refresh &&
+		    dither_type == st7305->last_dither_type) {
+			st7305_trim_pages(pixels, st7305->sent_pages, desc->page_size,
+					  &first_page, &end_page);
+			if (first_page == end_page)
+				goto out;
+		}
+
 		ret = mipi_dbi_command(dbi, MIPI_DCS_SET_PAGE_ADDRESS,
 				       desc->raset[0] + first_page,
 				       desc->raset[0] + end_page - 1);
@@ -389,6 +399,11 @@ static void st7305_fb_dirty(struct drm_framebuffer *fb, struct drm_rect *rect,
 		goto out;
 
 	ret = mipi_dbi_command_buf(dbi, MIPI_DCS_WRITE_MEMORY_START, pixels, len);
+	if (!ret && st7305->sent_pages) {
+		size_t offset = pixels - (u8 *)dbidev->tx_buf;
+
+		memcpy(st7305->sent_pages + offset, pixels, len);
+	}
 
 err_msg:
 	st7305->needs_full_refresh = ret != 0;
@@ -404,7 +419,7 @@ out:
 static bool st7305_requires_full_refresh(const struct st7305 *st7305,
 					 u8 dither_type)
 {
-	if (st7305->needs_full_refresh)
+	if (!st7305->panel_ready || st7305->needs_full_refresh)
 		return true;
 
 	if (dither_type != st7305->last_dither_type)
@@ -852,6 +867,8 @@ static int st7305_probe(struct spi_device *spi)
 	mode = st7305->desc->mode;
 	width = mode->hdisplay;
 	bufsize = st7305->desc->bufsize;
+	if (st7305->desc->partial_refresh)
+		st7305->sent_pages = devm_kmalloc(dev, bufsize, GFP_KERNEL);
 	st7305->scanline = devm_kmalloc_array(dev, width, sizeof(*st7305->scanline),
 					      GFP_KERNEL);
 	if (!st7305->scanline)
