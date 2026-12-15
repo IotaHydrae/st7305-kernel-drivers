@@ -55,6 +55,7 @@ struct st7305 {
 	atomic_t te_seq;
 	wait_queue_head_t te_wq;
 	bool te_timed_out;
+	bool removing;
 
 	u8 dither_type;
 	u8 last_dither_type;
@@ -356,33 +357,18 @@ static void st7305_wait_te(struct st7305 *st7305)
 	seq = atomic_read(&st7305->te_seq);
 
 	/* An IRQ after the snapshot counts even if it arrives before we sleep. */
-	if (!wait_event_timeout(st7305->te_wq,
-				atomic_read(&st7305->te_seq) != seq,
-				msecs_to_jiffies(ST7305_TE_TIMEOUT_MS))) {
-		st7305->te_timed_out = true;
-		dev_warn(st7305->dev,
-			 "TE wait timed out after %d ms; skipping TE until panel reinit\n",
-			 ST7305_TE_TIMEOUT_MS);
-	}
-}
+	if (wait_event_timeout(st7305->te_wq,
+			       READ_ONCE(st7305->removing) ||
+			       atomic_read(&st7305->te_seq) != seq,
+			       msecs_to_jiffies(ST7305_TE_TIMEOUT_MS)))
+		return;
+	if (READ_ONCE(st7305->removing))
+		return;
 
-static int st7305_flush_rows(struct st7305 *st7305, struct drm_rect *rect)
-{
-	const struct st7305_panel_desc *desc = st7305->desc;
-	u8 *tx_buf = (u8 *)st7305->dbidev->tx_buf;
-	unsigned int first_page = rect->y1 / 2;
-	unsigned int end_page = DIV_ROUND_UP(rect->y2, 2);
-	int ret;
-
-	ret = mipi_dbi_command(st7305->dbi, MIPI_DCS_SET_PAGE_ADDRESS,
-			       desc->raset[0] + first_page, desc->raset[0] + end_page - 1);
-	if (ret)
-		return ret;
-
-	st7305_wait_te(st7305);
-	return mipi_dbi_command_buf(st7305->dbi, MIPI_DCS_WRITE_MEMORY_START,
-				    tx_buf + first_page * desc->page_size,
-				    (end_page - first_page) * desc->page_size);
+	st7305->te_timed_out = true;
+	dev_warn(st7305->dev,
+		 "TE wait timed out after %d ms; skipping TE until panel reinit\n",
+		 ST7305_TE_TIMEOUT_MS);
 }
 
 static void st7305_fb_dirty(struct drm_framebuffer *fb, struct drm_rect *rect,
@@ -391,11 +377,16 @@ static void st7305_fb_dirty(struct drm_framebuffer *fb, struct drm_rect *rect,
 	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(fb->dev);
 	struct mipi_dbi *dbi = &dbidev->dbi;
 	struct st7305 *st7305 = dbi_to_st7305(&dbidev->dbi);
-	int ret = 0;
+	const struct st7305_panel_desc *desc;
+	u8 *pixels = (u8 *)dbidev->tx_buf;
+	size_t len;
+	int ret;
 	int idx;
 
 	if (!drm_dev_enter(fb->dev, &idx))
 		return;
+	if (READ_ONCE(st7305->removing))
+		goto out;
 
 	if (!st7305->panel_ready) {
 		st7305_panel_enable(st7305);
@@ -410,13 +401,27 @@ static void st7305_fb_dirty(struct drm_framebuffer *fb, struct drm_rect *rect,
 	if (ret)
 		goto err_msg;
 
-	if (st7305->desc->partial_refresh) {
-		ret = st7305_flush_rows(st7305, rect);
-	} else {
-		st7305_wait_te(st7305);
-		ret = mipi_dbi_command_buf(dbi, MIPI_DCS_WRITE_MEMORY_START,
-					   (u8 *)dbidev->tx_buf, st7305->desc->bufsize);
+	desc = st7305->desc;
+	len = desc->bufsize;
+	if (desc->partial_refresh) {
+		unsigned int first_page = rect->y1 / 2;
+		unsigned int end_page = DIV_ROUND_UP(rect->y2, 2);
+
+		ret = mipi_dbi_command(dbi, MIPI_DCS_SET_PAGE_ADDRESS,
+				       desc->raset[0] + first_page,
+				       desc->raset[0] + end_page - 1);
+		if (ret)
+			goto err_msg;
+
+		pixels += first_page * desc->page_size;
+		len = (end_page - first_page) * desc->page_size;
 	}
+
+	st7305_wait_te(st7305);
+	if (READ_ONCE(st7305->removing))
+		goto out;
+
+	ret = mipi_dbi_command_buf(dbi, MIPI_DCS_WRITE_MEMORY_START, pixels, len);
 
 err_msg:
 	st7305->needs_full_refresh = ret != 0;
@@ -965,6 +970,11 @@ static int st7305_remove(struct spi_device *spi)
 	DRM_DEBUG_KMS("\n");
 
 	sysfs_remove_group(&st7305->dev->kobj, &st7305_attr_group);
+
+	/* Wake in-flight refreshes before unplug waits for drm_dev_exit(). */
+	WRITE_ONCE(st7305->removing, true);
+	if (st7305->te)
+		wake_up_all(&st7305->te_wq);
 
 	drm_dev_unplug(drm);
 	drm_atomic_helper_shutdown(drm);
