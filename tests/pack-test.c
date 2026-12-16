@@ -108,6 +108,68 @@ static void check_page_windows(void)
 	puts("Page windows match the byte reference");
 }
 
+static void check_split_windows(void)
+{
+	enum { pages = 200 };
+	u8 sent[pages * page_size] = { 0 }, pixels[sizeof(sent)] = { 0 };
+	struct st7305_window windows[2];
+	unsigned int n;
+
+	/* Vary the gap across the split threshold and the full W420 range. */
+	for (unsigned int last = 1; last < pages; last++) {
+		pixels[0] = pixels[(last + 1) * page_size - 1] = 1;
+		n = st7305_page_windows(pixels, sent, page_size, 0, pages, windows);
+		if (n != (last < 7 ? 1U : 2U) || windows[0].first != 0 ||
+		    windows[n - 1].end != last + 1 ||
+		    (n == 2 && (windows[0].end != 1 || windows[1].first != last))) {
+			fprintf(stderr, "Incorrect split for pages 0 and %u\n", last);
+			exit(EXIT_FAILURE);
+		}
+		pixels[(last + 1) * page_size - 1] = 0;
+	}
+
+	/* Exhaust every 8-page change pattern and damage subwindow. */
+	{
+		enum { test_pages = 8 };
+		u8 small_sent[test_pages * page_size] = { 0 };
+		u8 small_pixels[sizeof(small_sent)];
+
+		for (unsigned int bits = 0; bits < (1U << test_pages); bits++) {
+			for (unsigned int lo = 0; lo <= test_pages; lo++) {
+				for (unsigned int hi = lo; hi <= test_pages; hi++) {
+					memset(small_pixels, 0, sizeof(small_pixels));
+					for (unsigned int p = 0; p < test_pages; p++)
+						if (bits & (1U << p))
+							small_pixels[p * page_size + p] = 1;
+					n = st7305_page_windows(small_pixels, small_sent,
+							       page_size, lo, hi, windows);
+					for (unsigned int p = 0; p < test_pages; p++) {
+						int changed = !!(bits & (1U << p));
+						int covered = 0;
+
+						for (unsigned int w = 0; w < n; w++)
+							covered |= p >= windows[w].first &&
+								   p < windows[w].end;
+						if (changed && p >= lo && p < hi && !covered)
+							exit(EXIT_FAILURE);
+					}
+				}
+			}
+		}
+	}
+
+	/* Ignore page 0 outside damage and skip the longer of two gaps. */
+	memset(pixels, 0, sizeof(pixels));
+	pixels[9 * page_size] = pixels[91 * page_size] = pixels[199 * page_size] = 1;
+	n = st7305_page_windows(pixels, sent, page_size, 4, pages, windows);
+	if (n != 2 || windows[0].first != 9 || windows[0].end != 92 ||
+	    windows[1].first != 199 || windows[1].end != 200) {
+		fprintf(stderr, "Incorrect windows around the longest gap\n");
+		exit(EXIT_FAILURE);
+	}
+	puts("W420 split page windows match the expected ranges");
+}
+
 static void check_xrgb_pack(void)
 {
 	u8 row[4 * max_width], gray[max_width];
@@ -149,6 +211,7 @@ int main(void)
 	check_panel(0);
 	check_xrgb_pack();
 	check_page_windows();
+	check_split_windows();
 	check_panel(1);
 	puts("ST7305/ST7306 row packing matches the pixel reference");
 	return 0;

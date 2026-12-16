@@ -5,7 +5,11 @@
 #include <linux/types.h>
 #include <linux/string.h>
 
-/* Trim only the ends: one contiguous page window per transfer. */
+/* All page ranges use an exclusive end. */
+struct st7305_window {
+	unsigned int first, end;
+};
+
 static inline void st7305_trim_pages(const u8 *pixels, const u8 *sent,
 				     unsigned int size, unsigned int *first,
 				     unsigned int *end)
@@ -24,6 +28,44 @@ static inline void st7305_trim_pages(const u8 *pixels, const u8 *sent,
 			break;
 		(*end)--;
 	}
+}
+
+/*
+ * At 10 MHz six W420 pages cost 360 us. Amortize a second RASET/RAMWR
+ * over at least that much data, and bound command overhead to one split.
+ */
+static inline unsigned int st7305_page_windows(const u8 *pixels, const u8 *sent,
+					       unsigned int size, unsigned int first,
+					       unsigned int end, struct st7305_window windows[2])
+{
+	const unsigned int min_gap = 6;
+	unsigned int p, gap = 0, longest = 0, split = 0;
+
+	st7305_trim_pages(pixels, sent, size, &first, &end);
+	if (first == end)
+		return 0;
+
+	windows[0] = (struct st7305_window){ first, end };
+	if (end - first < min_gap + 2)
+		return 1;
+
+	/* The first and last pages are already known to differ. */
+	for (p = first + 1; p < end - 1; p++) {
+		if (memcmp(pixels + p * size, sent + p * size, size)) {
+			gap = 0;
+			continue;
+		}
+		if (++gap > longest) {
+			longest = gap;
+			split = p + 1;
+		}
+	}
+	if (longest < min_gap)
+		return 1;
+
+	windows[0].end = split - longest;
+	windows[1] = (struct st7305_window){ split, end };
+	return 2;
 }
 
 /* XRGB8888 is B,G,R,X in memory. Only complete groups reach this path. */

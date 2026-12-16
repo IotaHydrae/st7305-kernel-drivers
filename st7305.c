@@ -375,9 +375,11 @@ static void st7305_fb_dirty(struct drm_framebuffer *fb,
 	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(fb->dev);
 	struct mipi_dbi *dbi = &dbidev->dbi;
 	struct st7305 *st7305 = dbi_to_st7305(&dbidev->dbi);
-	const struct st7305_panel_desc *desc;
-	u8 *pixels = (u8 *)dbidev->tx_buf;
-	size_t len;
+	const struct st7305_panel_desc *desc = st7305->desc;
+	struct st7305_window windows[2];
+	u8 *frame = (u8 *)dbidev->tx_buf;
+	unsigned int window_count = 1;
+	unsigned int i;
 	int ret;
 	int idx;
 
@@ -396,40 +398,50 @@ static void st7305_fb_dirty(struct drm_framebuffer *fb,
 	if (ret)
 		goto err_msg;
 
-	desc = st7305->desc;
-	len = desc->bufsize;
 	if (desc->partial_refresh) {
 		unsigned int first_page = rect->y1 / 2;
 		unsigned int end_page = DIV_ROUND_UP(rect->y2, 2);
 
+		windows[0] = (struct st7305_window){ first_page, end_page };
 		/* A successful full transfer seeds the optional page cache. */
 		if (st7305->sent_pages && !st7305->needs_full_refresh &&
 		    dither_type == st7305->last_dither_type) {
-			st7305_trim_pages(pixels, st7305->sent_pages, desc->page_size,
-					  &first_page, &end_page);
-			if (first_page == end_page)
+			window_count = st7305_page_windows(frame, st7305->sent_pages,
+							   desc->page_size, first_page,
+							   end_page, windows);
+			if (!window_count)
 				goto out;
 		}
-
-		ret = mipi_dbi_command(dbi, MIPI_DCS_SET_PAGE_ADDRESS,
-				       desc->raset[0] + first_page,
-				       desc->raset[0] + end_page - 1);
-		if (ret)
-			goto err_msg;
-
-		pixels += first_page * desc->page_size;
-		len = (end_page - first_page) * desc->page_size;
 	}
 
-	st7305_wait_te(st7305);
-	if (READ_ONCE(st7305->removing))
-		goto out;
+	for (i = 0; i < window_count; i++) {
+		size_t offset = 0, len = desc->bufsize;
 
-	ret = mipi_dbi_command_buf(dbi, MIPI_DCS_WRITE_MEMORY_START, pixels, len);
-	if (!ret && st7305->sent_pages) {
-		size_t offset = pixels - (u8 *)dbidev->tx_buf;
+		if (READ_ONCE(st7305->removing))
+			goto out;
+		if (desc->partial_refresh) {
+			ret = mipi_dbi_command(dbi, MIPI_DCS_SET_PAGE_ADDRESS,
+					       desc->raset[0] + windows[i].first,
+					       desc->raset[0] + windows[i].end - 1);
+			if (ret)
+				goto err_msg;
 
-		memcpy(st7305->sent_pages + offset, pixels, len);
+			offset = windows[i].first * desc->page_size;
+			len = (windows[i].end - windows[i].first) * desc->page_size;
+		}
+
+		/* Both windows belong to the same TE interval. */
+		if (!i)
+			st7305_wait_te(st7305);
+		if (READ_ONCE(st7305->removing))
+			goto out;
+
+		ret = mipi_dbi_command_buf(dbi, MIPI_DCS_WRITE_MEMORY_START,
+					   frame + offset, len);
+		if (ret)
+			goto err_msg;
+		if (st7305->sent_pages)
+			memcpy(st7305->sent_pages + offset, frame + offset, len);
 	}
 
 err_msg:
@@ -488,7 +500,7 @@ static void st7305_pipe_update(struct drm_simple_display_pipe *pipe,
 	}
 
 	st7305_rect_to_panel(rect, dbidev->rotation, mode->hdisplay, mode->vdisplay);
-	/* Keep one page window, but avoid reading gaps between sparse clips. */
+	/* Avoid reading gaps between sparse clips. */
 	if (!full && drm_plane_get_damage_clips_count(state) > 1 &&
 	    drm_plane_get_damage_clips_count(state) <= ARRAY_SIZE(damage.clips)) {
 		struct drm_atomic_helper_damage_iter iter;
