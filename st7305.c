@@ -12,6 +12,7 @@
 
 #include <linux/atomic.h>
 #include <linux/backlight.h>
+#include <linux/bitmap.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/gpio/consumer.h>
@@ -311,9 +312,60 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 
 struct st7305_damage {
 	struct drm_rect bounds;
-	struct drm_rect clips[8];
-	unsigned int count;
+	struct drm_atomic_helper_damage_iter clips;
+	enum {
+		ST7305_DAMAGE_SINGLE,
+		ST7305_DAMAGE_SPARSE,
+		ST7305_DAMAGE_DENSE,
+	} type;
 };
+
+/* Between consecutive clip edges in Y, every row has the same dirty columns. */
+static void st7305_copy_dense(void *dst, const void *src, struct drm_framebuffer *fb,
+			      const struct st7305_damage *damage, u8 dither_type)
+{
+	struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(fb->dev);
+	const struct drm_display_mode *mode = dbidev_to_st7305(dbidev)->desc->mode;
+	const struct drm_rect *bounds = &damage->bounds;
+	/* A page is at most U8_MAX bytes, with at most four columns per byte. */
+	DECLARE_BITMAP(columns, 4 * U8_MAX);
+	struct drm_rect run = { };
+	unsigned int x1, x2;
+	int y, next;
+
+	for (y = bounds->y1; y < bounds->y2; y = next) {
+		struct drm_atomic_helper_damage_iter iter = damage->clips;
+		struct drm_rect clip;
+
+		next = bounds->y2;
+		bitmap_zero(columns, bounds->x2);
+		drm_atomic_for_each_plane_damage(&iter, &clip) {
+			st7305_rect_to_panel(&clip, dbidev->rotation, mode->hdisplay,
+					     mode->vdisplay);
+			if (clip.y2 <= y)
+				continue;
+			if (clip.y1 > y) {
+				next = min(next, clip.y1);
+				continue;
+			}
+			next = min(next, clip.y2);
+			bitmap_set(columns, clip.x1, drm_rect_width(&clip));
+		}
+
+		bitmap_for_each_set_region(columns, x1, x2, bounds->x1, bounds->x2) {
+			/* Keep adjacent full-width rows eligible for batched reads. */
+			if (run.y2 == y && run.x1 == x1 && run.x2 == x2) {
+				run.y2 = next;
+				continue;
+			}
+			if (run.y2)
+				st7305_xrgb8888_to_mono(dst, src, fb, &run, dither_type);
+			run = (struct drm_rect){ x1, y, x2, next };
+		}
+	}
+	if (run.y2)
+		st7305_xrgb8888_to_mono(dst, src, fb, &run, dither_type);
+}
 
 static int st7305_buf_copy(void *dst, struct drm_framebuffer *fb,
 			   const struct st7305_damage *damage, u8 dither_type)
@@ -321,7 +373,6 @@ static int st7305_buf_copy(void *dst, struct drm_framebuffer *fb,
 	struct drm_gem_cma_object *cma_obj = drm_fb_cma_get_gem_obj(fb, 0);
 	struct dma_buf_attachment *import_attach = cma_obj->base.import_attach;
 	void *src = cma_obj->vaddr;
-	unsigned int i;
 	int ret;
 
 	if (import_attach) {
@@ -331,10 +382,22 @@ static int st7305_buf_copy(void *dst, struct drm_framebuffer *fb,
 			return ret;
 	}
 
-	if (!damage->count)
+	if (damage->type == ST7305_DAMAGE_SINGLE) {
 		st7305_xrgb8888_to_mono(dst, src, fb, &damage->bounds, dither_type);
-	for (i = 0; i < damage->count; i++)
-		st7305_xrgb8888_to_mono(dst, src, fb, &damage->clips[i], dither_type);
+	} else if (damage->type == ST7305_DAMAGE_SPARSE) {
+		struct mipi_dbi_dev *dbidev = drm_to_mipi_dbi_dev(fb->dev);
+		const struct drm_display_mode *mode = dbidev_to_st7305(dbidev)->desc->mode;
+		struct drm_atomic_helper_damage_iter iter = damage->clips;
+		struct drm_rect clip;
+
+		drm_atomic_for_each_plane_damage(&iter, &clip) {
+			st7305_rect_to_panel(&clip, dbidev->rotation, mode->hdisplay,
+					     mode->vdisplay);
+			st7305_xrgb8888_to_mono(dst, src, fb, &clip, dither_type);
+		}
+	} else {
+		st7305_copy_dense(dst, src, fb, damage, dither_type);
+	}
 
 	if (import_attach)
 		return dma_buf_end_cpu_access(import_attach->dmabuf, DMA_FROM_DEVICE);
@@ -490,7 +553,7 @@ static void st7305_pipe_update(struct drm_simple_display_pipe *pipe,
 	if (!pipe->crtc.state->active || !fb)
 		return;
 
-	damage.count = 0;
+	damage.type = ST7305_DAMAGE_SINGLE;
 	full = st7305_requires_full_refresh(st7305, dither_type);
 	if (full) {
 		*rect = (struct drm_rect){ 0, 0, fb->width, fb->height };
@@ -498,24 +561,28 @@ static void st7305_pipe_update(struct drm_simple_display_pipe *pipe,
 		return;
 	}
 
-	st7305_rect_to_panel(rect, dbidev->rotation, mode->hdisplay, mode->vdisplay);
-	/* Avoid reading gaps between sparse clips. */
-	if (!full && drm_plane_get_damage_clips_count(state) > 1 &&
-	    drm_plane_get_damage_clips_count(state) <= ARRAY_SIZE(damage.clips)) {
+	if (!full && drm_plane_get_damage_clips_count(state) > 1) {
 		struct drm_atomic_helper_damage_iter iter;
 		struct drm_rect clip;
-		unsigned int area = 0;
+		int remaining = drm_rect_width(rect) * drm_rect_height(rect);
 
-		drm_atomic_helper_damage_iter_init(&iter, old_state, state);
+		drm_atomic_helper_damage_iter_init(&damage.clips, old_state, state);
+		iter = damage.clips;
+		damage.type = ST7305_DAMAGE_SPARSE;
 		drm_atomic_for_each_plane_damage(&iter, &clip) {
-			area += drm_rect_width(&clip) * drm_rect_height(&clip);
-			st7305_rect_to_panel(&clip, dbidev->rotation, mode->hdisplay,
-					     mode->vdisplay);
-			damage.clips[damage.count++] = clip;
+			if (drm_rect_equals(&clip, rect)) {
+				damage.type = ST7305_DAMAGE_SINGLE;
+				break;
+			}
+			/* Overlap can exhaust the area budget while leaving holes. */
+			remaining -= drm_rect_width(&clip) * drm_rect_height(&clip);
+			if (remaining <= 0) {
+				damage.type = ST7305_DAMAGE_DENSE;
+				break;
+			}
 		}
-		if (area >= drm_rect_width(rect) * drm_rect_height(rect))
-			damage.count = 0;
 	}
+	st7305_rect_to_panel(rect, dbidev->rotation, mode->hdisplay, mode->vdisplay);
 	st7305_fb_dirty(fb, &damage, dither_type);
 }
 
