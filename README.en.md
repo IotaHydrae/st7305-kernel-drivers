@@ -156,17 +156,25 @@ adb shell 'insmod /tmp/st7305_tinydrm.ko'
 
 #### Dithering
 
-Set `config/dither_type` on the panel's SPI device to `0` (off, default),
-`1` (Bayer 4×4), `2` (Bayer 16×16), `3` (32×32 blue noise), or `4` (Atkinson).
+For web pages, documents and desktop applications, enable mode `5` (desktop)
+on the board.
+
+```sh
+echo 5 > /sys/bus/spi/devices/spi0.0/config/dither_type
+```
+
+Desktop mode uses a 16×16 ordered pattern anchored to panel coordinates.
+Gray levels 0–34 stay black and 241–255 stay white. At gray 240, a thin
+horizontal or vertical line retains one black dot per 16 pixels to keep
+light controls visible on white. The 17 coverage levels can show banding
+in gradients. Try `3` (32×32 blue noise) for photos and smooth gradients.
+
+Other settings are `0` (off, default), `1` (Bayer 4×4), `2` (Bayer 16×16)
+and `4` (Atkinson). Atkinson recomputes the full screen on every update to
+keep error diffusion consistent. Other modes support partial W420 updates.
 Writing the setting requests a DRM redraw of the current framebuffer. If none
 is bound, the setting takes effect on the next refresh. A failed DRM commit
 returns an error but retains the setting for the next refresh.
-Atkinson recomputes and sends the full screen on every update to keep
-error diffusion consistent. Other modes can still use partial W420 updates.
-
-```sh
-echo 3 > /sys/class/spi_master/spi0/spi0.0/config/dither_type
-```
 
 ## Optional: Register a panel by SPI ID
 

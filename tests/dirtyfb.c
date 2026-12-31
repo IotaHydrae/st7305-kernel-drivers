@@ -76,11 +76,10 @@ static int check_clips(int fd, uint32_t fb_id)
 		perror("get framebuffer");
 		return EXIT_FAILURE;
 	}
-	if (dither || fb.width != 300 || fb.height != 400 ||
+	if ((dither != 0 && dither != 5) || fb.width != 300 || fb.height != 400 ||
 	    fb.pixel_format != DRM_FORMAT_XRGB8888 || fb.pitches[0] != 1200 ||
 	    fb.offsets[0] || fb.modifier[0] || !fb.handles[0]) {
-		fputs("Expected a linear 300x400 XRGB8888 W420 framebuffer with "
-		      "zero offset and dither_type=0\n", stderr);
+		fputs("Expected linear W420 300x400 XRGB8888, offset 0, dither 0 or 5\n", stderr);
 		return EXIT_FAILURE;
 	}
 	map.handle = fb.handles[0];
@@ -113,7 +112,9 @@ static int check_clips(int fd, uint32_t fb_id)
 
 	for (size_t i = 0; i < sizeof(counts) / sizeof(*counts); i++) {
 		unsigned int count = counts[i];
-		uint32_t color = i % 2 ? 0 : 0xffffff;
+		/* Desktop gray 128 is black at both test pixels and white at (0, 0). */
+		uint32_t dark = dither == 5 ? 0x808080 : 0;
+		uint32_t color = i % 2 ? dark : 0xffffff;
 
 		if (count == 3) {
 			/* Overlaps exceed the bounding area, leaving a one-column gap. */

@@ -157,6 +157,26 @@ static const u8 blue_noise32x32[32][32] = {
 	  0x81, 0xF0, 0x15, 0x57, 0x3C, 0x18, 0xB5, 0x60, 0x28, 0x73 },
 };
 
+/*
+ * Desktop UI. Keep dark text solid through gray 34 and retain a dot at
+ * gray 240 for light controls. Closer cutoffs near mid-gray boost contrast.
+ * Store the cutoffs in bit-reversed order to spread dots along a line.
+ * Two copies let each row start at any phase without a per-pixel offset.
+ */
+static const u8 desktop_cutoffs[] = {
+	34, 129, 109, 166, 79, 139, 121, 224, 55, 133, 116, 194, 99, 149, 125, 240,
+	34, 129, 109, 166, 79, 139, 121, 224, 55, 133, 116, 194, 99, 149, 125, 240,
+};
+
+/*
+ * Rotate through all 16 phases so one-pixel horizontal and vertical lines
+ * have equal coverage. Modulo 8, rows 2k and 2k+1 start at k and k+3.
+ * This also balances both diagonals for each pair of successive cutoffs.
+ */
+static const u8 desktop_phase[16] = {
+	0, 3, 9, 4, 2, 13, 11, 6, 12, 15, 5, 8, 14, 1, 7, 10,
+};
+
 static const u8 *dither_threshold_row(u8 type, unsigned int y, unsigned int *mask)
 {
 	switch (type) {
@@ -169,6 +189,9 @@ static const u8 *dither_threshold_row(u8 type, unsigned int y, unsigned int *mas
 	case DITHER_TYPE_BLUE_NOISE_32X32:
 		*mask = 31;
 		return blue_noise32x32[y & 31];
+	case DITHER_TYPE_DESKTOP:
+		*mask = 15;
+		return desktop_cutoffs + desktop_phase[y & 15];
 	default:
 		return 0;
 	}
@@ -217,6 +240,8 @@ const char *dither_get_name(u8 type)
 		return "blue_noise32x32";
 	case DITHER_TYPE_ATKINSON:
 		return "atkinson";
+	case DITHER_TYPE_DESKTOP:
+		return "desktop";
 	default:
 		return "invalid";
 	}
@@ -228,7 +253,8 @@ void dither_gray8_to_bw(u8 type, const u8 *src, u8 *dst, int width, int height)
 	int y;
 
 	if (!src || !dst || width <= 0 || height <= 0 ||
-	    type == DITHER_TYPE_NONE || type >= DITHER_TYPE_ATKINSON)
+	    type == DITHER_TYPE_NONE || type == DITHER_TYPE_ATKINSON ||
+	    type >= DITHER_TYPE_MAX)
 		return;
 
 	for (y = 0; y < height; y++) {
