@@ -186,20 +186,27 @@ static void check_xrgb_pack(void)
 			p[0] = 127 + i;
 			p[1] = p[2] = 128;
 		}
-		gray[i] = (3 * p[2] + 6 * p[1] + p[0]) / 10;
+		gray[i] = (3 * p[2] + 6 * p[1] + p[0]) / 10 >= 128 ? 255 : 0;
 	}
-	for (unsigned int y = 2; y <= 5; y++) {
-		u8 polarity = y < 4 ? 0 : 255;
 
-		for (unsigned int x = 0; x < max_width; x += 4) {
-			for (unsigned int w = 4; w <= max_width - x; w += 4) {
-				memset(expected, 0xa5, sizeof(expected));
-				memcpy(actual, expected, sizeof(actual));
-				pack_reference(expected, gray, x, y, w, polarity, 0);
-				st7305_pack_xrgb(actual, row, x, y, w, page_size, polarity);
-				if (memcmp(actual, expected, sizeof(actual))) {
-					fprintf(stderr, "XRGB mismatch at %u,%u width %u\n", x, y, w);
-					exit(EXIT_FAILURE);
+	for (unsigned int y = 2; y <= 5; y++) {
+		for (unsigned int x = 0; x <= max_width; x++) {
+			for (unsigned int width = 0; width <= max_width - x; width++) {
+				for (unsigned int pol = 0; pol < 2; pol++) {
+					u8 polarity = pol ? 255 : 0;
+
+					for (unsigned int i = 0; i < sizeof(actual); i++)
+						actual[i] = (u8)(0xa5 + 37 * i);
+					memcpy(expected, actual, sizeof(actual));
+					pack_reference(expected, gray + x, x, y, width,
+						       polarity, 0);
+					st7305_pack_xrgb(actual, row + 4 * x, x, y,
+							 width, page_size, polarity);
+					if (memcmp(actual, expected, sizeof(actual))) {
+						fprintf(stderr, "XRGB mismatch at %u,%u width %u polarity %u\n",
+							x, y, width, pol);
+						exit(EXIT_FAILURE);
+					}
 				}
 			}
 		}

@@ -68,10 +68,25 @@ static inline unsigned int st7305_page_windows(const u8 *pixels, const u8 *sent,
 	return 2;
 }
 
-/* XRGB8888 is B,G,R,X in memory. Only complete groups reach this path. */
-static inline unsigned int st7305_white(const u8 *p)
+/* XRGB8888 is B,G,R,X in memory. */
+static __always_inline unsigned int st7305_white(const u8 *p)
 {
 	return 3 * p[2] + 6 * p[1] + p[0] >= 1280;
+}
+
+static inline void st7305_pack_xrgb_edge(u8 *dst, const u8 *row,
+					 unsigned int slot, unsigned int count,
+					 unsigned int parity, u8 polarity)
+{
+	u8 mask = 0, bits = 0;
+	unsigned int shift = 7 - 2 * slot - parity;
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		mask |= 1U << (shift - 2 * i);
+		bits |= st7305_white(row + 4 * i) << (shift - 2 * i);
+	}
+	*dst = (*dst & ~mask) | (bits ^ (polarity & mask));
 }
 
 static inline void st7305_pack_xrgb(u8 *dst, const u8 *row, unsigned int x,
@@ -79,16 +94,34 @@ static inline void st7305_pack_xrgb(u8 *dst, const u8 *row, unsigned int x,
 				    u8 page_size, u8 polarity)
 {
 	unsigned int parity = y & 1;
+	unsigned int slot = x & 3;
 	u8 mask = 0xaa >> parity;
 	u8 invert = polarity & mask;
 
+	if (!width)
+		return;
+
 	dst += (y >> 1) * page_size + (x >> 2);
+	if (slot) {
+		unsigned int count = 4 - slot;
+
+		if (count > width)
+			count = width;
+		st7305_pack_xrgb_edge(dst, row, slot, count, parity, polarity);
+		dst++;
+		row += 4 * count;
+		width -= count;
+	}
+
 	for (; width >= 4; width -= 4, row += 16, dst++) {
 		u8 bits = (st7305_white(row) << 7) | (st7305_white(row + 4) << 5) |
 			  (st7305_white(row + 8) << 3) | (st7305_white(row + 12) << 1);
 
 		*dst = (*dst & ~mask) | ((bits >> parity) ^ invert);
 	}
+
+	if (width)
+		st7305_pack_xrgb_edge(dst, row, 0, width, parity, polarity);
 }
 
 /* Update only the requested columns of one row in a shared page byte. */

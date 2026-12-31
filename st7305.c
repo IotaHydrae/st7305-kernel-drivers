@@ -273,8 +273,7 @@ static void st7305_xrgb8888_to_mono(u8 *dst, const void *vaddr,
 				       sizeof(*line));
 		}
 		gray = (u8 *)line;
-		if (dither_type == DITHER_TYPE_NONE && desc->pack_row == st7305_pack_row &&
-		    !((width | (clip->x1 + desc->left_offset)) & 3)) {
+		if (dither_type == DITHER_TYPE_NONE && desc->pack_row == st7305_pack_row) {
 			st7305_pack_xrgb(dst, gray, clip->x1 + desc->left_offset, y,
 					 width, desc->page_size, polarity);
 			continue;
